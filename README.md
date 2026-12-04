@@ -203,3 +203,7 @@ the preview runs in the `ocskit-pages-preview` container (`docker stop|start ocs
 python3 -m unittest discover -s tests -v
 python3 ocs_kit_installer.py --dry-run --answers answers.json   # see exactly what would run
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Based on the Open Coding Society project.
