@@ -8,7 +8,7 @@
 #   3. (label "full-build" or manual run) per-kit Jekyll builds + internal link check
 #
 # Needs the OCS-Kit repo (sync tool + canonical catalog). Set repository variable OCS_KIT_REPO
-# (default CSA-Admin-OCS/OCS-Kit); if it is private, add a read token as secret OCS_KIT_TOKEN.
+# (default CSA-Admin-OCS/OCS-Kit-Vanilla); if it is private, add a read token as secret OCS_KIT_TOKEN.
 name: Kit tests
 
 on:
@@ -36,7 +36,7 @@ jobs:
       - name: Check out OCS-Kit (sync tool + canonical catalog)
         uses: actions/checkout@v4
         with:
-          repository: ${{ vars.OCS_KIT_REPO || 'CSA-Admin-OCS/OCS-Kit' }}
+          repository: ${{ vars.OCS_KIT_REPO || 'CSA-Admin-OCS/OCS-Kit-Vanilla' }}
           token: ${{ secrets.OCS_KIT_TOKEN || github.token }}
           path: ocs-kit
 
