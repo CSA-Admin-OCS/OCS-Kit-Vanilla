@@ -77,6 +77,17 @@ class BackupTests(unittest.TestCase):
         rows = sqlite3.connect(out / "data/spring/volumes/sqlite.db").execute("SELECT count(*) FROM person").fetchone()[0]
         self.assertEqual(rows, 3)
 
+    def test_a_bad_database_file_does_not_stop_the_backup(self):
+        bad = self.root / "data/flask/instance/uploads/admin/evil.db"
+        bad.write_bytes(backup.SQLITE_MAGIC + b"\x00" * 200)
+        with mock.patch("builtins.print"):
+            self.assertEqual(backup.main([]), 2)
+        archive = next((self.root / "backups").glob("testkit-*.tgz"))
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+        self.assertIn("data/flask/instance/uploads/admin/evil.db", names)
+        self.assertIn("data/spring/volumes/sqlite.db", names)
+
     def test_keeps_only_the_newest(self):
         for _ in range(4):
             archives = self.run_backup("--keep", "2")

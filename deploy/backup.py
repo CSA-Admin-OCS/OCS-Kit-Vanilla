@@ -12,6 +12,7 @@ Nightly at 03:17 (crontab -e, as the deploy user):
 
 Archives hold passwords and password hashes: they are written mode 600 in a mode 700 folder.
 A database outside ./data, such as MySQL on RDS, is not in the archive: use its own snapshots.
+A file that looks like a database but cannot be snapshotted is archived as-is, with a warning and exit 2.
 Standard library only.
 """
 import argparse
@@ -63,18 +64,21 @@ def sidecar_of(path):
 
 
 def snapshot(src, dst):
-    """Copy a live SQLite database with the online backup API, then check the copy."""
+    """Copy a live SQLite database with the online backup API and check the copy.
+    Returns None, or why it could not, so one bad file never stops the whole backup."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(src, timeout=30)
-    target = sqlite3.connect(dst)
     try:
-        source.backup(target)
-        result = target.execute("PRAGMA integrity_check").fetchone()[0]
-    finally:
-        target.close()
-        source.close()
-    if result != "ok":
-        fail("%s: snapshot failed integrity_check: %s" % (src, result))
+        source = sqlite3.connect(src, timeout=30)
+        target = sqlite3.connect(dst)
+        try:
+            source.backup(target)
+            result = target.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            target.close()
+            source.close()
+    except sqlite3.Error as e:
+        return str(e)
+    return None if result == "ok" else "integrity_check: " + result
 
 
 def create(here, keep, s3):
@@ -95,22 +99,25 @@ def create(here, keep, s3):
 
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=out))
     partial = archive.with_name(archive.name + ".partial")
-    databases = []
+    databases, snapshotted, warnings = [], set(), []
     try:
         fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
             for path in sorted(p for p in data.rglob("*") if p.is_file() and not p.is_symlink()):
                 rel = path.relative_to(here)
-                owner = sidecar_of(path)
-                if owner is not None and is_sqlite(owner):
+                if sidecar_of(path) in snapshotted:
                     continue  # folded into that database's snapshot
                 if is_sqlite(path):
                     copy = staging / rel
-                    snapshot(path, copy)
-                    tar.add(copy, arcname=str(rel))
-                    databases.append(str(rel))
-                else:
-                    tar.add(path, arcname=str(rel))
+                    problem = snapshot(path, copy)
+                    if problem is None:
+                        tar.add(copy, arcname=str(rel))
+                        databases.append(str(rel))
+                        snapshotted.add(path)
+                        continue
+                    # Keep the raw file (and its -wal, which follows) rather than lose the whole backup
+                    warnings.append("%s: no snapshot (%s); archived the raw file" % (rel, problem))
+                tar.add(path, arcname=str(rel))
             for name in SECRET_FILES:
                 if (here / name).is_file():
                     tar.add(here / name, arcname=name)
@@ -123,6 +130,8 @@ def create(here, keep, s3):
     size = archive.stat().st_size
     print("backup: %s (%.1f MB, %d database%s: %s)" % (
         archive, size / 1e6, len(databases), "" if len(databases) == 1 else "s", ", ".join(databases) or "none"))
+    for warning in warnings:
+        print("backup: WARNING " + warning, file=sys.stderr)
 
     if s3:
         if not shutil.which("aws"):
@@ -132,7 +141,7 @@ def create(here, keep, s3):
         print("backup: copied to %s" % dest)
 
     prune(out, project, keep)
-    return archive
+    return archive, warnings
 
 
 def prune(out, project, keep):
@@ -190,8 +199,8 @@ def main(argv=None):
         return verify(args.verify)
     if args.keep < 1:
         fail("--keep must be at least 1")
-    create(HERE, args.keep, args.s3)
-    return 0
+    _archive, warnings = create(HERE, args.keep, args.s3)
+    return 2 if warnings else 0
 
 
 if __name__ == "__main__":
