@@ -5,7 +5,7 @@
 # The report is posted to a single issue titled "Upstream scan report" (created once, then updated).
 #
 # Needs: the OCS-Kit repo (sync tool + canonical catalog). Set repository variable OCS_KIT_REPO
-# (default CSA-Admin-OCS/OCS-Kit); if it is private, add a read token as secret OCS_KIT_TOKEN.
+# (default CSA-Admin-OCS/OCS-Kit-Vanilla); if it is private, add a read token as secret OCS_KIT_TOKEN.
 # A private upstream: add a read token as secret UPSTREAM_TOKEN. It is masked and sent as an HTTP
 # header through git's environment, never put in the URL, so it can't reach the report or the issue.
 # The "upstream" input must be a plain URL; a URL with user:token@ in it is masked and refused.
@@ -37,7 +37,7 @@ jobs:
       - name: Check out OCS-Kit (sync tool)
         uses: actions/checkout@v4
         with:
-          repository: ${{ vars.OCS_KIT_REPO || 'CSA-Admin-OCS/OCS-Kit' }}
+          repository: ${{ vars.OCS_KIT_REPO || 'CSA-Admin-OCS/OCS-Kit-Vanilla' }}
           token: ${{ secrets.OCS_KIT_TOKEN || github.token }}
           path: ocs-kit
 

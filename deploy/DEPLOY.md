@@ -19,7 +19,7 @@ and `DOCKERHUB_TOKEN`.
 
 ## 2. Copy to the server
 
-Needed: `docker-compose.yml`, `setup.py`, `templates/`, `profiles/`, `DEPLOY.md`. Python 3.8+, Docker
+Needed: `docker-compose.yml`, `setup.py`, `backup.py`, `health.py`, `templates/`, `profiles/`, `DEPLOY.md`. Python 3.8+, Docker
 and Compose v2 are the only requirements. Not needed there: `build-images.sh`, `workflows/`.
 
     scp -r deploy myserver:~/ocs-kit-deploy
@@ -114,19 +114,38 @@ The same with curl (repeat for Spring, with `/authenticate` and its cookie):
 
 ## Backups
 
-All state is in `./data` plus the generated secrets. With the stack stopped (or accepting a SQLite
-snapshot taken live):
+All state is in `./data` plus the generated secrets. `backup.py` copies it while the stack runs: each
+SQLite database through SQLite's online backup (consistent even mid-write), then uploads and the env
+files, into `backups/<project>-<time>.tgz`. It keeps the newest 14.
 
-    docker compose stop flask spring
-    tar czf ~/ocs-kit-backup-$(date +%F).tgz data .env flask.env spring.env CREDENTIALS.txt
-    docker compose start flask spring
+    ./backup.py                                  # one backup now
+    ./backup.py --s3 s3://my-bucket/ocs-kit      # and a copy off the server (needs the aws CLI)
+    ./backup.py --verify backups/<archive>.tgz   # restore drill: unpack to a temp folder, check every database
 
-Keep the archive private: it holds passwords and password hashes. To restore, unpack it into the folder and
-`docker compose up -d`.
+Run it nightly (`crontab -e` as the deploy user):
+
+    17 3 * * * cd ~/ocs-kit-deploy && ./backup.py --s3 s3://my-bucket/ocs-kit >> backups/backup.log 2>&1
+
+Keep the archives private: they hold passwords and password hashes (mode 600, folder mode 700). A
+database outside `./data`, such as MySQL on RDS, is not in the archive: rely on its own snapshots.
+
+To restore: `docker compose down`, move `data/` aside, `tar xzf backups/<archive>.tgz`, `docker compose up -d`.
+Run `--verify` on an archive once a month so a restore is known to work before it is needed.
+
+## Monitoring
+
+`health.py` checks every container's state and health, both backends' `/api/kit`, free disk, and that the
+newest backup is under 26 hours old. With `--public` it also checks the public hostnames and fails when a
+certificate has under 14 days left. It exits 1 if anything fails.
+
+To get alerts in Discord or Slack, put an incoming webhook URL in `alert-webhook` (`chmod 600 alert-webhook`)
+or in `OCS_ALERT_WEBHOOK`. It posts once when something breaks and once when it recovers. Every 5 minutes:
+
+    */5 * * * * cd ~/ocs-kit-deploy && ./health.py --public > /dev/null 2>&1
 
 ## Update
 
-Back up first, then:
+Back up first (`./backup.py`), then:
 
     ./setup.py --image-tag 1.1.0
     docker compose pull && docker compose up -d
