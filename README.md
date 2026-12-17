@@ -95,6 +95,8 @@ Same questions, with defaults in `[brackets]`; passwords are typed hidden.
 OCS_ADMIN_PASSWORD='Admin#2024ok' OCS_SETTING_GEMINI_API_KEY=... ./install.sh --answers answers.json
 ```
 
+(Typing a password in the command puts it in your shell history. Export it from a protected file instead, or leave it out and use the terminal wizard, which hides what you type.)
+
 `answers.json` (every key optional except `school_name` and `admin_email`):
 
 ```json
@@ -203,6 +205,13 @@ the preview runs in the `ocskit-pages-preview` container (`docker stop|start ocs
 python3 -m unittest discover -s tests -v
 python3 ocs_kit_installer.py --dry-run --answers answers.json   # see exactly what would run
 ```
+
+## Keys and secrets
+
+- **Backend secrets** (`SECRET_KEY`, `JWT_SECRET`, `RESET_TOKEN_SECRET`, passwords, `GEMINI_API_KEY`) go in each backend's `.env`, which the installer writes with mode 600. A backend ships safe defaults in code (Spring's `application.properties`, Flask's `__init__.py`) and the `.env` overrides them. Never commit a `.env`.
+- **Website settings are public.** Anything the installer writes into the website's `_config.yml`, such as `kit.voicerss_api_key`, ends up in the page source that every visitor downloads. Leave such a setting empty unless the key is safe to publish.
+- **A feature with no key turns itself off** instead of crashing the site.
+- **Development:** run the installer locally and use `--dry-run` to see what it will write. **Deployment:** follow [deploy/DEPLOY.md](deploy/DEPLOY.md). `setup.py` writes `.env`, `flask.env`, `spring.env` and `CREDENTIALS.txt` with mode 600 and keeps existing secrets when you re-run it. Serve over HTTPS only.
 
 ## License
 
