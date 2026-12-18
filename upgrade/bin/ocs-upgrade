@@ -1,0 +1,1779 @@
+#!/usr/bin/env python3
+"""ocs-upgrade: one-button, self-testing, zero-downtime upgrades of spring and flask on cockpit.
+
+Every job runs as a systemd user unit (ocs-upgrade@<job>.service), so it keeps going when
+the browser tab or SSH session that started it goes away.
+
+Jobs
+  deploy       upgrade every app that has new upstream commits
+  rehearse     everything except touching production: back up, build, boot the new code on
+               a copy of the data with no network, run every check, then throw it all away
+  redeploy     rebuild the commit that is already deployed and swap it in (tests the swap)
+  auto         nightly run: like deploy, but only when there is something new, and never
+               retries targets that already failed
+  rollback     put back the images from before the last deploy (code only)
+  rollback-db  the same, and also restore the databases from the backup taken just before
+               that deploy (loses every change made since)
+  heal         point nginx back at healthy containers and remove leftover temporary ones
+
+How a deploy keeps the site up
+  1. Preflight: disk, memory/swap, both apps healthy, git state safe to fast-forward.
+  2. Backups of both databases, checked (SQLite integrity; MySQL dump restored into a
+     scratch server and row-counted).
+  3. Candidate images are built under a separate tag while production keeps serving. The
+     spring build runs its unit tests. If production stops answering during a build, the
+     build is cancelled.
+  4. Rehearsal: the candidate boots against a copy of the backup on an internal Docker
+     network (no internet, so no emails, AI calls or push). Schema checks run on that copy.
+     Any failure stops here, and production was never touched.
+  5. Cutover per app: fresh backup, then a temporary "bridge" container runs the new image
+     on spare ports. nginx is switched to it (graceful reload), the real container is
+     recreated on the new image, nginx is switched back, and the bridge is removed.
+  6. Post-checks for 45 s (HTTP locally and publicly, container stability, database
+     structure, row counts, roles). Any failure rolls that app back automatically: previous
+     image plus the backup taken just before the cutover.
+"""
+import argparse
+import fcntl
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+HOME = os.path.expanduser('~')
+ROOT = os.environ.get('OCS_ROOT') or os.path.join(HOME, 'ocs-upgrade')
+STATE = os.path.join(ROOT, 'state')
+RUNS = os.path.join(ROOT, 'runs')
+WORK = os.path.join(ROOT, 'work')
+BACKUPS = os.environ.get('OCS_BACKUPS') or os.path.join(HOME, 'upgrade_backups')
+NGINX_FILE = '/etc/nginx/conf.d/ocs-upstreams.conf'
+NGINX_BACKUPS = os.path.join(ROOT, 'nginx-backup')
+REHEARSAL_NET = 'ocs-rehearsal'
+MYSQL_IMAGE = 'mysql:8.4'
+FLASK_DB = 'user_management'
+KEEP_BACKUP_DIRS = 10
+KEEP_RUN_DIRS = 30
+MIN_FREE_GB = 6
+MIN_MEM_MB = 1500          # MemAvailable + SwapFree before a build or bridge
+BACKUP_MARKER = '.ocs-upgrade'
+
+# Long initial delays so the rehearsal and bridge containers never start AI grading runs.
+JAVA_QUIET = ('-Dassignments.ai-regrade.initial-delay-ms=86400000 '
+              '-Dassignments.night-grading.initial-delay-ms=86400000')
+
+APPS = {
+    'spring': {
+        'dir': os.path.join(HOME, 'open', 'spring'),
+        'branch': 'master',
+        'service': 'web',
+        'container': 'spring-web-1',
+        'image': 'java_springv1',
+        'network': 'spring_default',
+        'ports': {8585: 18585, 8589: 18589},   # live port -> bridge port
+        'http_port': 8585,
+        'health': [('/', (200, 302)), ('/api/person/get', (401, 403))],
+        'public': 'https://spring.opencodingsociety.com/',
+        'public_ok': (200, 302),
+        'sidecars': {'code_runner': ('runner', 'spring_runner')},
+        'data': ('volumes', '/app/volumes'),
+        'startup_timeout': 420,
+        'fatal': r'APPLICATION FAILED TO START|Exception in thread "main"|OutOfMemoryError',
+    },
+    'flask': {
+        'dir': os.path.join(HOME, 'open', 'flask'),
+        'branch': 'main',
+        'service': 'web',
+        'container': 'flask-web-1',
+        'image': 'flask_open',
+        'network': 'flask_default',
+        'ports': {8587: 18587},
+        'http_port': 8587,
+        'health': [('/', (200,)), ('/api/id', (401, 403))],
+        'public': 'https://flask.opencodingsociety.com/',
+        'public_ok': (200,),
+        'sidecars': {'socketio': ('socket', 'socket_open'), 'code_runner': ('runner', 'flask_runner')},
+        'data': ('instance', '/app/instance'),
+        'startup_timeout': 240,
+        'fatal': r'Worker failed to boot|App failed to load|RuntimeError: .*SECRET',
+    },
+}
+APP_ORDER = ['spring', 'flask']
+# nginx upstream name -> (app, live port)
+UPSTREAMS = [('ocs_spring', 'spring', 8585), ('ocs_spring_chat', 'spring', 8589), ('ocs_flask', 'flask', 8587)]
+UPSTREAM_BY_PORT = {port: name for name, _app, port in UPSTREAMS}
+
+
+# ----------------------------------------------------------------------------- basics
+
+class Stop(Exception):
+    """Stopped before production was touched."""
+    result = 'stopped'
+
+
+class NeedsDecision(Stop):
+    """Stopped before production was touched; a person has to decide something."""
+    result = 'needs_decision'
+
+
+class CheckFailed(Exception):
+    """A check failed after production was touched; the caller rolls back."""
+
+
+class RolledBack(Exception):
+    result = 'rolled_back'
+
+
+class CmdError(Exception):
+    def __init__(self, cmd, rc, out):
+        self.cmd, self.rc, self.out = cmd, rc, out
+        shown = cmd if isinstance(cmd, str) else ' '.join(str(c) for c in cmd)
+        super().__init__(f'command failed (exit {rc}): {shown[:200]}\n{tail(out, 15)}')
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
+
+
+def tail(text, n=20):
+    lines = (text or '').rstrip().splitlines()
+    return '\n'.join(lines[-n:])
+
+
+def ensure_dirs():
+    for d in (STATE, RUNS, WORK, BACKUPS):
+        os.makedirs(d, exist_ok=True)
+
+
+def atomic_write(path, text, mode=0o644):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.tmp-')
+    with os.fdopen(fd, 'w') as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+class Ctx:
+    """The current run: id, log file, status file, temp files to clean up."""
+
+    def __init__(self, job):
+        self.job = job
+        self.id = datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.dir = os.path.join(RUNS, self.id)
+        os.makedirs(self.dir, exist_ok=True)
+        self.log_path = os.path.join(self.dir, 'run.log')
+        self.logf = open(self.log_path, 'a', buffering=1)
+        self.backup_dir = os.path.join(BACKUPS, self.id)
+        self.tempfiles = []
+        self.status = {
+            'run_id': self.id, 'job': job, 'state': 'running', 'started': now_iso(),
+            'finished': None, 'result': None, 'message': '', 'phase': 'starting',
+            'detail': '', 'log': self.log_path, 'backup_dir': None, 'checks': [],
+            'apps': {}, 'warnings': [], 'pid': os.getpid(),
+        }
+        self.save()
+
+    def log(self, msg):
+        for line in str(msg).splitlines() or ['']:
+            stamped = f'{time.strftime("%H:%M:%S")} {line}'
+            print(stamped, flush=True)
+            self.logf.write(stamped + '\n')
+
+    def save(self):
+        self.status['updated'] = now_iso()
+        atomic_write(os.path.join(STATE, 'status.json'), json.dumps(self.status, indent=1))
+
+    def phase(self, name, detail=''):
+        self.log(f'== {name}' + (f': {detail}' if detail else ''))
+        self.status['phase'], self.status['detail'] = name, detail
+        self.save()
+
+    def check(self, app, name, ok, detail=''):
+        mark = 'PASS' if ok else 'FAIL'
+        self.log(f'   [{mark}] {app}: {name}' + (f' ({detail})' if detail else ''))
+        self.status['checks'].append({'app': app, 'name': name, 'ok': bool(ok), 'detail': detail, 'at': now_iso()})
+        self.save()
+        return ok
+
+    def warn(self, msg):
+        self.log(f'   WARNING: {msg}')
+        self.status['warnings'].append(msg)
+        self.save()
+
+    def ensure_backup_dir(self):
+        os.makedirs(self.backup_dir, exist_ok=True)
+        open(os.path.join(self.backup_dir, BACKUP_MARKER), 'w').close()
+        self.status['backup_dir'] = self.backup_dir
+        self.save()
+        return self.backup_dir
+
+
+CTX = None
+
+
+def log(msg):
+    if CTX:
+        CTX.log(msg)
+    else:
+        print(msg, flush=True)
+
+
+def sh(cmd, check=True, timeout=600, input=None, cwd=None, env=None, logfile=None, quiet=True):
+    """Run a command. Returns CompletedProcess with text stdout (stderr merged)."""
+    shell = isinstance(cmd, str)
+    if not quiet:
+        log(f'   $ {cmd if shell else " ".join(map(str, cmd))}')
+    full_env = None
+    if env:
+        full_env = dict(os.environ)
+        full_env.update(env)
+    if logfile:
+        with open(logfile, 'ab') as f:
+            p = subprocess.run(cmd, shell=shell, stdout=f, stderr=subprocess.STDOUT, timeout=timeout,
+                               input=input.encode() if isinstance(input, str) else input, cwd=cwd, env=full_env)
+        with open(logfile, errors='replace') as f:
+            out = tail(f.read(), 60)
+        p = subprocess.CompletedProcess(cmd, p.returncode, out, '')
+    else:
+        p = subprocess.run(cmd, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+                           input=input, cwd=cwd, env=full_env, text=True, errors='replace')
+    if check and p.returncode != 0:
+        raise CmdError(cmd, p.returncode, p.stdout)
+    return p
+
+
+def out(cmd, **kw):
+    return sh(cmd, **kw).stdout.strip()
+
+
+# ----------------------------------------------------------------------------- git
+
+def git(app, *args, **kw):
+    return sh(['git', '-C', APPS[app]['dir'], *args], **kw)
+
+
+def git_out(app, *args, **kw):
+    return git(app, *args, **kw).stdout.strip()
+
+
+def is_ancestor(app, a, b):
+    return git(app, 'merge-base', '--is-ancestor', a, b, check=False).returncode == 0
+
+
+def dirty_files(app):
+    """Tracked files with local changes: list of (status, path)."""
+    raw = git(app, 'status', '--porcelain=v1', '-z', '--untracked-files=no').stdout
+    items, parts, i = [], raw.split('\0'), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if not entry:
+            continue
+        status, path = entry[:2], entry[3:]
+        if status[0] in 'RC':          # rename/copy: next field is the source path
+            i += 1
+        items.append((status, path))
+    return items
+
+
+def untracked_files(app):
+    raw = git(app, 'ls-files', '--others', '--exclude-standard', '-z').stdout
+    return [p for p in raw.split('\0') if p]
+
+
+def changed_between(app, a, b):
+    raw = git(app, 'diff', '--name-only', '-z', a, b).stdout
+    return [p for p in raw.split('\0') if p]
+
+
+def commit_time(app, rev):
+    return int(git_out(app, 'log', '-1', '--format=%ct', rev))
+
+
+# ----------------------------------------------------------------------------- docker
+
+def docker_inspect(ref, fmt, kind=None):
+    cmd = ['docker'] + ([kind] if kind else []) + ['inspect', '-f', fmt, ref]
+    p = sh(cmd, check=False, timeout=60)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def container_exists(name):
+    return docker_inspect(name, '{{.Id}}', 'container') is not None
+
+
+def container_running(name):
+    return docker_inspect(name, '{{.State.Running}}', 'container') == 'true'
+
+
+def container_ip(name, network):
+    return docker_inspect(name, '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % network, 'container')
+
+
+def image_commit(image_ref):
+    v = docker_inspect(image_ref, '{{index .Config.Labels "ocs.commit"}}', 'image')
+    return v if v and v != '<no value>' else None
+
+
+def remove_container(name, grace=20):
+    if container_exists(name):
+        sh(['docker', 'stop', '-t', str(grace), name], check=False, timeout=grace + 60)
+        sh(['docker', 'rm', '-f', name], check=False, timeout=60)
+
+
+def container_logs(name, since=None):
+    cmd = ['docker', 'logs'] + (['--since', since] if since else []) + [name]
+    return sh(cmd, check=False, timeout=60).stdout
+
+
+def compose(app, *args, timeout=600):
+    return sh(['docker', 'compose', *args], cwd=APPS[app]['dir'], timeout=timeout)
+
+
+def compose_env(app, overrides=None):
+    """The environment compose gives the app's web service, written to a private env file."""
+    a = APPS[app]
+    raw = sh(['docker', 'compose', 'config', '--format', 'json'], cwd=a['dir'], timeout=60).stdout
+    raw = raw[raw.index('{'):]   # compose may print warnings first
+    env = json.loads(raw)['services'][a['service']].get('environment') or {}
+    if isinstance(env, list):
+        env = dict(item.split('=', 1) if '=' in item else (item, '') for item in env)
+    env = {k: '' if v is None else str(v) for k, v in env.items()}
+    env.update(overrides or {})
+    for k, v in env.items():
+        if '\n' in v:
+            raise Stop(f'{app}: .env value {k} spans several lines; docker --env-file cannot carry it')
+    fd, path = tempfile.mkstemp(dir=WORK, prefix=f'.env-{app}-')
+    with os.fdopen(fd, 'w') as f:
+        for k, v in env.items():
+            f.write(f'{k}={v}\n')
+    os.chmod(path, 0o600)
+    if CTX:
+        CTX.tempfiles.append(path)
+    return path, env
+
+
+def force_rmtree(path):
+    """Remove a work directory, including files a container created as root."""
+    if not os.path.exists(path):
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.exists(path) and os.path.realpath(path).startswith(os.path.realpath(WORK) + os.sep):
+        sh(['sudo', '-n', 'rm', '-rf', '--one-file-system', path], check=False)
+
+
+def ensure_rehearsal_net():
+    if docker_inspect(REHEARSAL_NET, '{{.Id}}', 'network') is None:
+        sh(['docker', 'network', 'create', '--internal', REHEARSAL_NET])
+
+
+# ----------------------------------------------------------------------------- http
+
+def http_status(url, timeout=6):
+    """Status code of a GET without following redirects; 0 when nothing answers."""
+    u = urlsplit(url)
+    try:
+        if u.scheme == 'https':
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout,
+                                               context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        conn.request('GET', (u.path or '/') + (('?' + u.query) if u.query else ''),
+                     headers={'User-Agent': 'ocs-upgrade-healthcheck'})
+        code = conn.getresponse().status
+        conn.close()
+        return code
+    except Exception:
+        return 0
+
+
+def health_codes(app, base):
+    return [(path, http_status(base + path), ok) for path, ok in APPS[app]['health']]
+
+
+def healthy(app, base):
+    return all(code in ok for _p, code, ok in health_codes(app, base))
+
+
+def wait_healthy(app, base, timeout, container=None, label=''):
+    deadline = time.time() + timeout
+    codes = []
+    while time.time() < deadline:
+        if container and not container_running(container):
+            raise CheckFailed(f'{label or container} exited while starting:\n'
+                              f'{tail(container_logs(container), 25)}')
+        codes = health_codes(app, base)
+        if all(code in ok for _p, code, ok in codes):
+            return codes
+        time.sleep(3)
+    shown = ', '.join(f'{p} -> {c}' for p, c, _ in codes)
+    raise CheckFailed(f'{label or app} did not become healthy within {timeout}s ({shown})')
+
+
+def local_base(app, bridge=False):
+    port = APPS[app]['http_port']
+    if bridge:
+        port = APPS[app]['ports'][port]
+    return f'http://127.0.0.1:{port}'
+
+
+# ----------------------------------------------------------------------------- system checks
+
+def disk_free_gb(path='/'):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize / 1024 ** 3
+
+
+def meminfo():
+    info = {}
+    with open('/proc/meminfo') as f:
+        for line in f:
+            k, v = line.split(':', 1)
+            info[k] = int(v.split()[0]) // 1024
+    return info
+
+
+def mem_headroom_mb():
+    m = meminfo()
+    return m.get('MemAvailable', 0) + m.get('SwapFree', 0)
+
+
+def port_free(port):
+    import socket
+    s = socket.socket()
+    s.settimeout(1)
+    try:
+        return s.connect_ex(('127.0.0.1', port)) != 0
+    finally:
+        s.close()
+
+
+# ----------------------------------------------------------------------------- spring database
+
+def sqlite_snapshot(path):
+    """Structure, row counts, integrity and role facts of a SQLite database (read only)."""
+    con = sqlite3.connect(path, timeout=30)
+    try:
+        con.execute('PRAGMA query_only=1')
+        con.execute('PRAGMA busy_timeout=30000')
+        tables = sorted(r[0] for r in con.execute(
+            "select name from sqlite_master where type='table' and name not like 'sqlite_%'"))
+        cols = {t: sorted(r[1] for r in con.execute(f'pragma table_info("{t}")')) for t in tables}
+        counts = {t: con.execute(f'select count(*) from "{t}"').fetchone()[0] for t in tables}
+        integrity = con.execute('pragma integrity_check').fetchone()[0]
+        roles = spring_roles(con, tables, cols)
+    finally:
+        con.close()
+    return {'kind': 'sqlite', 'integrity': integrity, 'tables': tables, 'cols': cols,
+            'counts': counts, 'roles': roles}
+
+
+def spring_roles(con, tables, cols):
+    """Roles live in person.roles_json; person_roles is the old table it was copied from."""
+    if 'person' not in tables or 'roles_json' not in cols.get('person', []):
+        return None
+    one = lambda q: con.execute(q).fetchone()[0]
+    admins = one("select count(*) from person where roles_json like '%ADMIN%'")
+    lost = None
+    if 'person_roles' in tables:
+        lost = one("select count(*) from person p where exists"
+                   " (select 1 from person_roles r where r.person_id = p.id)"
+                   " and (p.roles_json is null or p.roles_json in ('', '[]'))")
+    return {'admins': admins, 'lost': lost, 'persons': one('select count(*) from person')}
+
+
+def sqlite_backup(live, dest):
+    """Online backup (safe while spring writes), made self-contained and checked."""
+    tmp = dest + '.partial'
+    for p in (tmp, dest):
+        if os.path.exists(p):
+            os.remove(p)
+    src = sqlite3.connect(live, timeout=60)
+    dst = sqlite3.connect(tmp)
+    try:
+        src.execute('PRAGMA busy_timeout=60000')
+        src.backup(dst)
+        dst.execute('PRAGMA journal_mode=DELETE')   # one file, no -wal beside it
+        ok = dst.execute('pragma integrity_check').fetchone()[0]
+    finally:
+        dst.close()
+        src.close()
+    if ok != 'ok':
+        raise Stop(f'spring backup failed its integrity check: {ok}')
+    os.replace(tmp, dest)
+    return dest
+
+
+def sqlite_restore(backup, live):
+    """Put a backup in place of the live file. Nothing may have the database open."""
+    for ext in ('-wal', '-shm', '-journal'):
+        if os.path.exists(live + ext):
+            os.remove(live + ext)
+    tmp = live + '.ocs-restore'
+    shutil.copy2(backup, tmp)
+    os.replace(tmp, live)
+
+
+# ----------------------------------------------------------------------------- flask database
+
+def flask_db_creds(env):
+    return env.get('DB_ENDPOINT') or '', env.get('DB_USERNAME') or '', env.get('DB_PASSWORD') or ''
+
+
+def mysql_query(host, user, pw, sql, db=FLASK_DB, port=3306, timeout=120):
+    p = sh(['mysql', '-h', host, '-P', str(port), '-u', user, '-N', '-B', db, '-e', sql],
+           env={'MYSQL_PWD': pw}, timeout=timeout)
+    return [line.split('\t') for line in p.stdout.splitlines() if line.strip()
+            and not line.startswith('mysql: [Warning]')]
+
+
+def mysql_snapshot(host, user, pw):
+    tables = sorted(r[0] for r in mysql_query(host, user, pw,
+        "select table_name from information_schema.tables where table_schema=database() and table_type='BASE TABLE'"))
+    cols = {t: [] for t in tables}
+    for t, c in mysql_query(host, user, pw,
+            'select table_name, column_name from information_schema.columns where table_schema=database()'):
+        if t in cols:
+            cols[t].append(c)
+    cols = {t: sorted(v) for t, v in cols.items()}
+    counts = {}
+    for i in range(0, len(tables), 40):
+        chunk = tables[i:i + 40]
+        sql = ' union all '.join(f"select '{t}', count(*) from `{t}`" for t in chunk)
+        for t, n in mysql_query(host, user, pw, sql):
+            counts[t] = int(n)
+    return {'kind': 'mysql', 'integrity': 'ok', 'tables': tables, 'cols': cols, 'counts': counts, 'roles': None}
+
+
+def mysql_dump(host, user, pw, dest):
+    base = ['mysqldump', '-h', host, '-u', user, '--single-transaction', '--no-tablespaces']
+    err = ''
+    for extra in (['--set-gtid-purged=OFF'], []):
+        with open(dest, 'wb') as f:
+            p = subprocess.run(base + extra + [FLASK_DB], stdout=f, stderr=subprocess.PIPE,
+                               env={**os.environ, 'MYSQL_PWD': pw}, timeout=900)
+        err = p.stderr.decode(errors='replace')
+        if p.returncode == 0 and dump_complete(dest):
+            return dest
+    raise Stop(f'flask database dump failed: {tail(err, 8)}')
+
+
+def dump_complete(path):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - 400))
+            return b'Dump completed' in f.read()
+    except OSError:
+        return False
+
+
+def dump_table_count(path):
+    n = 0
+    with open(path, 'rb') as f:
+        for line in f:
+            if line.startswith(b'CREATE TABLE'):
+                n += 1
+    return n
+
+
+def mysql_restore(host, user, pw, dump):
+    with open(dump, 'rb') as f:
+        p = subprocess.run(['mysql', '-h', host, '-u', user, FLASK_DB], stdin=f, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, env={**os.environ, 'MYSQL_PWD': pw}, timeout=1800)
+    if p.returncode != 0:
+        raise CmdError('mysql restore', p.returncode, p.stdout.decode(errors='replace'))
+
+
+# ----------------------------------------------------------------------------- comparing snapshots
+
+def compare(before, after, strict, allow_row_loss=()):
+    """Problems (list) and notes (list) going from one snapshot to another.
+
+    strict: a copy nobody else writes to (rehearsal); any lost row is a problem.
+    not strict: the live database, where users keep working; small drops are allowed.
+    """
+    problems, notes = [], []
+    if after['integrity'] != 'ok':
+        problems.append(f"integrity check: {after['integrity']}")
+    for t in before['tables']:
+        if t not in after['tables']:
+            problems.append(f'table {t} disappeared')
+            continue
+        gone = sorted(set(before['cols'].get(t, [])) - set(after['cols'].get(t, [])))
+        if gone:
+            problems.append(f'table {t} lost column(s) {", ".join(gone)}')
+        b, a = before['counts'].get(t, 0), after['counts'].get(t, 0)
+        if a < b and t not in allow_row_loss:
+            limit = 0 if strict else max(5, int(b * 0.02))
+            if b - a > limit:
+                problems.append(f'table {t} lost {b - a} of {b} rows')
+    new_tables = sorted(set(after['tables']) - set(before['tables']))
+    if new_tables:
+        notes.append(f'new tables: {", ".join(new_tables)}')
+    for t in before['tables']:
+        added = sorted(set(after['cols'].get(t, [])) - set(before['cols'].get(t, [])))
+        if t in after['tables'] and added:
+            notes.append(f'{t}: new column(s) {", ".join(added)}')
+    rb, ra = before.get('roles'), after.get('roles')
+    if ra is not None:
+        if ra.get('lost'):
+            problems.append(f"{ra['lost']} people lost their roles")
+        if ra['admins'] < 1:
+            problems.append('no admin accounts left')
+        elif rb is not None and ra['admins'] < rb['admins'] - (0 if strict else 1):
+            problems.append(f"admins went from {rb['admins']} to {ra['admins']}")
+        notes.append(f"roles: {ra['persons']} people, {ra['admins']} admins, "
+                     f"{ra['lost'] if ra['lost'] is not None else 'n/a'} lost")
+    elif rb is not None:
+        problems.append('person.roles_json disappeared')
+    return problems, notes
+
+
+def classify_schema(rc, report):
+    """What flask's db_upgrade.py --check output means for an unattended run."""
+    lines = [l.strip() for l in report.splitlines()]
+    if rc == 0:
+        return 'none'
+    if rc == 3 or any(l.startswith('Rebuild needed') for l in lines):
+        raise NeedsDecision('flask: db_upgrade.py says this schema change needs a rebuild '
+                            '(db_init.py + restore). That has to be done by hand; see the run log.')
+    if rc == 2:
+        cannot = [l for l in lines if l.startswith('CANNOT')]
+        notnull = [l for l in lines if l.startswith('Column to add') and 'NOT NULL' in l.upper()]
+        if cannot:
+            raise NeedsDecision('flask: db_upgrade.py cannot add: ' + '; '.join(cannot))
+        if notnull:
+            raise NeedsDecision('flask: new NOT NULL column(s) need a decision about the value existing rows get '
+                                '(db_upgrade.py --fill): ' + '; '.join(notnull))
+        return 'apply'
+    raise Stop(f'flask: db_upgrade.py --check failed (exit {rc}):\n{tail(report, 10)}')
+
+
+# ----------------------------------------------------------------------------- nginx
+
+def nginx_routes():
+    return read_json(os.path.join(STATE, 'nginx.json'), {}) or {}
+
+
+def render_upstreams(routes):
+    lines = ['# Managed by ocs-upgrade (~/ocs-upgrade/bin/ocs-upgrade). Do not edit by hand:',
+             '# each app normally goes to its live port; during an upgrade a temporary bridge',
+             '# container on the spare port takes the traffic while the live container restarts.']
+    for name, app, port in UPSTREAMS:
+        alt = APPS[app]['ports'][port]
+        first, second = (port, alt) if routes.get(app, 'primary') == 'primary' else (alt, port)
+        lines.append(f'upstream {name} {{ server 127.0.0.1:{first} max_fails=0; '
+                     f'server 127.0.0.1:{second} max_fails=0 backup; }}  # {app}: {routes.get(app, "primary")}')
+    return '\n'.join(lines) + '\n'
+
+
+def write_root_file(path, text):
+    sh(['sudo', '-n', 'tee', path], input=text, timeout=30)
+
+
+def nginx_reload():
+    t = sh(['sudo', '-n', 'nginx', '-t'], check=False, timeout=60)
+    if t.returncode != 0:
+        raise CmdError('nginx -t', t.returncode, t.stdout)
+    sh(['sudo', '-n', 'systemctl', 'reload', 'nginx'], timeout=60)
+
+
+def nginx_route(app, where):
+    routes = nginx_routes()
+    old_text = render_upstreams(routes)
+    routes[app] = where
+    write_root_file(NGINX_FILE, render_upstreams(routes))
+    try:
+        nginx_reload()
+    except Exception:
+        write_root_file(NGINX_FILE, old_text)
+        raise
+    atomic_write(os.path.join(STATE, 'nginx.json'), json.dumps(routes))
+    log(f'   nginx: {app} traffic -> {where}')
+    time.sleep(2)   # new workers take over; old ones finish their requests
+
+
+def nginx_ready():
+    p = sh(['sudo', '-n', 'nginx', '-T'], check=False, timeout=60)
+    return p.returncode == 0 and 'proxy_pass http://ocs_spring' in p.stdout and 'proxy_pass http://ocs_flask' in p.stdout
+
+
+def migrate_nginx_text(text):
+    """Point direct proxy_pass lines at the managed upstreams. Returns (new_text, changes)."""
+    pat = re.compile(r'proxy_pass\s+http://(localhost|127\.0\.0\.1):(8585|8587|8589)(/[^;\s]*)?\s*;')
+    changes = []
+    blocks = block_spans(text)
+    inserts = []   # (position, text)
+    for m in pat.finditer(text):
+        host, port, path = m.group(1), int(m.group(2)), m.group(3) or ''
+        loc = innermost_location(blocks, m.start(), text)
+        if loc is not None:
+            body = text[loc[0]:loc[1]]
+            if not re.search(r'proxy_set_header\s+Host\s', body, re.I):
+                if not re.search(r'proxy_set_header\s', body, re.I):
+                    raise ValueError(f'location at offset {loc[0]} sets no proxy headers of its own; '
+                                     'adding a Host header there would drop inherited ones')
+                eol = text.find('\n', m.end())
+                eol = len(text) if eol < 0 else eol
+                inserts.append((eol, f'\n        proxy_set_header Host {host}:{port};  # same Host as the old direct proxy_pass (ocs-upgrade)'))
+        changes.append((m.group(0), f'proxy_pass http://{UPSTREAM_BY_PORT[port]}{path};'))
+    if not changes:
+        return text, []
+    pieces, last = [], 0
+    edits = sorted([(m.start(), m.end(), f'proxy_pass http://{UPSTREAM_BY_PORT[int(m.group(2))]}{m.group(3) or ""};')
+                    for m in pat.finditer(text)] + [(p, p, t) for p, t in inserts])
+    for s, e, t in edits:
+        pieces.append(text[last:s])
+        pieces.append(t)
+        last = e
+    pieces.append(text[last:])
+    return ''.join(pieces), changes
+
+
+def block_spans(text):
+    """(open_brace_index, close_brace_index, header) for every {...} block; ignores comments."""
+    spans, stack = [], []
+    clean = re.sub(r'#[^\n]*', lambda m: ' ' * len(m.group(0)), text)
+    for i, ch in enumerate(clean):
+        if ch == '{':
+            start = max(clean.rfind(';', 0, i), clean.rfind('{', 0, i), clean.rfind('}', 0, i)) + 1
+            stack.append((i, clean[start:i].strip()))
+        elif ch == '}' and stack:
+            o, header = stack.pop()
+            spans.append((o, i, header))
+    return spans
+
+
+def innermost_location(blocks, pos, text):
+    best = None
+    for o, c, header in blocks:
+        if o < pos < c and header.startswith('location') and (best is None or o > best[0]):
+            best = (o, c)
+    return best
+
+
+def setup_nginx(undo=False, dry_run=False):
+    """One-time: route spring/flask through the managed upstreams (backed up, validated)."""
+    ensure_dirs()
+    sites = sorted(os.path.join('/etc/nginx/sites-enabled', f) for f in os.listdir('/etc/nginx/sites-enabled'))
+    if undo:
+        latest = sorted(os.listdir(NGINX_BACKUPS))[-1]
+        folder = os.path.join(NGINX_BACKUPS, latest)
+        manifest = read_json(os.path.join(folder, 'manifest.json'), {})
+        for real, saved in manifest.items():
+            with open(os.path.join(folder, saved)) as f:
+                write_root_file(real, f.read())
+            print(f'restored {real}')
+        nginx_reload()
+        return
+    routes = nginx_routes()
+    if dry_run:
+        import difflib
+        print(render_upstreams(routes))
+        for site in sites:
+            real = os.path.realpath(site)
+            text = sh(['sudo', '-n', 'cat', real]).stdout
+            new, changes = migrate_nginx_text(text)
+            if changes:
+                sys.stdout.writelines(difflib.unified_diff(text.splitlines(True), new.splitlines(True), real, real + ' (new)'))
+        return
+    write_root_file(NGINX_FILE, render_upstreams(routes))
+    folder = os.path.join(NGINX_BACKUPS, datetime.now().strftime('%Y%m%d_%H%M%S'))
+    os.makedirs(folder, exist_ok=True)
+    manifest, changed = {}, []
+    for site in sites:
+        real = os.path.realpath(site)
+        text = sh(['sudo', '-n', 'cat', real]).stdout
+        new, changes = migrate_nginx_text(text)
+        if not changes:
+            continue
+        saved = os.path.basename(real) + '.orig'
+        with open(os.path.join(folder, saved), 'w') as f:
+            f.write(text)
+        manifest[real] = saved
+        changed.append((real, new, changes))
+    atomic_write(os.path.join(folder, 'manifest.json'), json.dumps(manifest, indent=1))
+    if not changed:
+        print('nginx already uses the managed upstreams; nothing to change')
+        nginx_reload()
+        return
+    for real, new, changes in changed:
+        write_root_file(real, new)
+        for old, newline in changes:
+            print(f'{real}: {old}  ->  {newline}')
+    try:
+        nginx_reload()
+    except Exception:
+        for real, _new, _c in changed:
+            with open(os.path.join(folder, manifest[real])) as f:
+                write_root_file(real, f.read())
+        nginx_reload()
+        raise
+    atomic_write(os.path.join(STATE, 'nginx.json'), json.dumps({a: 'primary' for a in APPS}))
+    print(f'nginx updated; originals saved in {folder}')
+
+
+# ----------------------------------------------------------------------------- facts about each app
+
+def app_facts(app, fetch=False):
+    a = APPS[app]
+    f = {'app': app}
+    if fetch:
+        git(app, 'fetch', '-q', 'origin', timeout=180)
+    f['head'] = git_out(app, 'rev-parse', 'HEAD')
+    f['branch'] = git(app, 'symbolic-ref', '-q', '--short', 'HEAD', check=False).stdout.strip()
+    f['upstream'] = git(app, 'rev-parse', '-q', '--verify', '@{u}', check=False).stdout.strip() or None
+    f['origin_url'] = git_out(app, 'remote', 'get-url', 'origin')
+    img = docker_inspect(a['container'], '{{.Image}}', 'container')
+    f['container_image'] = img
+    f['container_running'] = container_running(a['container'])
+    created = docker_inspect(a['container'], '{{.Created}}', 'container')
+    f['container_created'] = created
+    deployed = image_commit(img) if img else None
+    f['deployed_known'] = bool(deployed)
+    if not deployed and created:
+        # Built before ocs-upgrade labelled images: trust HEAD unless it is newer than the container.
+        try:
+            built = datetime.fromisoformat(re.sub(r'\.\d+', '', created).replace('Z', '+00:00')).timestamp()
+            if commit_time(app, 'HEAD') <= built:
+                deployed = f['head']
+        except ValueError:
+            pass
+    f['deployed'] = deployed
+    base = deployed or f['head']
+    f['incoming'] = []
+    if f['upstream'] and is_ancestor(app, base, f['upstream']):
+        log_out = git_out(app, 'log', '--format=%h%x09%an%x09%cr%x09%s', '-n', '60', f'{base}..{f["upstream"]}')
+        f['incoming'] = [dict(zip(('sha', 'author', 'when', 'subject'), l.split('\t', 3)))
+                         for l in log_out.splitlines() if l]
+        f['incoming_count'] = int(git_out(app, 'rev-list', '--count', f'{base}..{f["upstream"]}'))
+    else:
+        f['incoming_count'] = None
+    f['dirty'] = [p for _s, p in dirty_files(app)]
+    return f
+
+
+def plan_app(app, job, ctx):
+    a = APPS[app]
+    f = app_facts(app, fetch=(job != 'redeploy'))
+    plan = {'app': app, 'facts': f, 'needed': False}
+    if not f['branch']:
+        raise NeedsDecision(f'{app}: the checkout is on a detached HEAD ({f["head"][:8]}), which usually means '
+                            'someone pinned it by hand. Check out the branch again once that is resolved.')
+    if f['branch'] != a['branch']:
+        raise NeedsDecision(f'{app}: the checkout is on branch {f["branch"]}, not {a["branch"]}')
+    if not f['upstream']:
+        raise NeedsDecision(f'{app}: branch {f["branch"]} has no upstream to pull from')
+    if job == 'redeploy':
+        target = f['deployed'] or f['head']
+    else:
+        target = f['upstream']
+    plan['target'] = target
+    plan['prev_head'] = f['head']
+    if not is_ancestor(app, f['head'], target):
+        raise NeedsDecision(f'{app}: the server has commits that are not upstream (HEAD {f["head"][:8]} is not part '
+                            f'of {target[:8]}); a fast-forward is impossible')
+    if job != 'redeploy' and f['deployed'] == target and f['container_running']:
+        return plan
+    plan['needed'] = True
+    incoming = set(changed_between(app, f['head'], target))
+    clash = sorted(incoming & set(f['dirty']))
+    if clash:
+        raise NeedsDecision(f'{app}: files edited by hand on the server are also changed upstream: '
+                            f'{", ".join(clash)}. Commit or discard those edits first.')
+    tracked_target = set(git_out(app, 'ls-tree', '-r', '--name-only', target).splitlines())
+    plan['collisions'] = sorted(set(untracked_files(app)) & tracked_target)
+    base = f['deployed'] or f['head']
+    since_build = changed_between(app, base, target) if base != target else []
+    plan['sidecars'] = [svc for svc, (d, _img) in a['sidecars'].items()
+                        if any(p.startswith(d + '/') for p in since_build)]
+    plan['changed_files'] = len(since_build)
+    ctx.status['apps'][app] = {'from': (f['deployed'] or f['head'])[:8], 'to': target[:8],
+                               'incoming': f['incoming_count'], 'sidecars': plan['sidecars'], 'state': 'planned'}
+    ctx.save()
+    return plan
+
+
+# ----------------------------------------------------------------------------- building
+
+def prepare_build_dir(app, plan):
+    """The tree `git pull` would produce: upstream at target, plus local edits and untracked files."""
+    a = APPS[app]
+    d = os.path.join(WORK, 'build', app)
+    force_rmtree(d)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    sh(['git', 'clone', '-q', '--no-hardlinks', '--no-checkout', a['dir'], d], timeout=600)
+    if sh(['git', '-C', d, 'cat-file', '-e', plan['target'] + '^{commit}'], check=False).returncode != 0:
+        sh(['git', '-C', d, 'fetch', '-q', a['dir'], '+refs/remotes/origin/*:refs/remotes/server/*'], timeout=600)
+    sh(['git', '-C', d, 'checkout', '-q', '--detach', plan['target']], timeout=600)
+    sh(['git', '-C', d, 'remote', 'set-url', 'origin', plan['facts']['origin_url']])
+    for status, path in dirty_files(app):
+        src, dst = os.path.join(a['dir'], path), os.path.join(d, path)
+        if 'D' in status:
+            if os.path.lexists(dst):
+                os.remove(dst)
+        elif os.path.isfile(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+    for path in untracked_files(app):
+        src, dst = os.path.join(a['dir'], path), os.path.join(d, path)
+        if os.path.lexists(dst) or not os.path.isfile(src) or os.path.getsize(src) > 50 * 1024 ** 2:
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    env = os.path.join(a['dir'], '.env')
+    if os.path.isfile(env):
+        shutil.copy2(env, os.path.join(d, '.env'))
+    if app == 'spring':
+        # The image must never copy database files or old backups (that filled the disk on Nov 17).
+        ignore = os.path.join(d, '.dockerignore')
+        have = open(ignore).read().split() if os.path.exists(ignore) else []
+        need = [x for x in ('volumes/', 'backups/', 'target/', 'venv/', '/sqlite.db', '*.log') if x not in have]
+        if need:
+            with open(ignore, 'a') as f:
+                f.write('\n' + '\n'.join(need) + '\n')
+    return d
+
+
+def build_images(app, plan, ctx):
+    a = APPS[app]
+    d = prepare_build_dir(app, plan)
+    jobs = [(a['image'], d, 'web')] + [(img, os.path.join(d, sub), svc)
+                                       for svc, (sub, img) in a['sidecars'].items() if svc in plan['sidecars']]
+    for image, context, svc in jobs:
+        logfile = os.path.join(ctx.dir, f'build-{app}-{svc}.log')
+        cmd = ['docker', 'build', '--label', f'ocs.commit={plan["target"]}', '--label', f'ocs.run={ctx.id}',
+               '-t', f'{image}:ocs-candidate', context]
+        ctx.phase(f'{app}: building {image}', 'production keeps serving; spring builds take 5-15 min')
+        guarded_build(cmd, logfile, ctx, app)
+        ctx.check(app, f'{svc} image builds' + (' and unit tests pass' if app == 'spring' and svc == 'web' else ''),
+                  True, test_summary(logfile))
+
+
+def test_summary(logfile):
+    """Add up Maven's per-class test lines (BuildKit output does not always show the totals line)."""
+    try:
+        text = open(logfile, errors='replace').read()
+    except OSError:
+        return ''
+    rows = re.findall(r'Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+).*? -- in (\S+)', text)
+    if not rows:
+        return ''
+    run, fail, err, skip = (sum(int(r[i]) for r in rows) for i in range(4))
+    return f'{run} tests in {len(rows)} classes, {fail} failures, {err} errors, {skip} skipped'
+
+
+def guarded_build(cmd, logfile, ctx, app):
+    """Run a build, cancelling it if production stops answering (a build once froze the server)."""
+    with open(logfile, 'ab') as f:
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
+    started, bad_since = time.time(), None
+    while proc.poll() is None:
+        time.sleep(15)
+        if time.time() - started > 3600:
+            proc.terminate()
+            raise Stop(f'{app}: build took over an hour; cancelled')
+        down = [x for x in APP_ORDER if not healthy(x, local_base(x))]
+        if down:
+            bad_since = bad_since or time.time()
+            if time.time() - bad_since > 90:
+                proc.terminate()
+                try:
+                    proc.wait(60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise Stop(f'{app}: production ({", ".join(down)}) stopped answering during the build, '
+                           'so the build was cancelled to protect the site. Check memory and swap.')
+        else:
+            bad_since = None
+    if proc.returncode != 0:
+        text = open(logfile, errors='replace').read()
+        tests = re.findall(r'(Tests run:.*(?:FAIL|Failures: [1-9]|Errors: [1-9]).*|\[ERROR\].*)', text)
+        detail = '\n'.join(tests[-12:]) if tests else tail(text, 25)
+        if CTX:
+            CTX.check(app, 'image builds and unit tests pass', False, 'see ' + logfile)
+        raise Stop(f'{app}: build failed (exit {proc.returncode}). Production was not touched.\n{detail}')
+
+
+# ----------------------------------------------------------------------------- backups
+
+def backup_app(app, ctx, label):
+    """Backup + snapshot of the live database. label: 'pre' (for rehearsal) or 'cutover'."""
+    bdir = ctx.ensure_backup_dir()
+    if app == 'spring':
+        live = os.path.join(APPS['spring']['dir'], 'volumes', 'sqlite.db')
+        dest = os.path.join(bdir, 'spring_sqlite.db' if label == 'pre' else 'spring_sqlite_cutover.db')
+        sqlite_backup(live, dest)
+        snap = sqlite_snapshot(dest)
+        roles = snap['roles'] or {}
+        ctx.check(app, f'{label} backup is complete and passes integrity_check', True,
+                  f'{os.path.getsize(dest) // 1024 // 1024} MB, {len(snap["tables"])} tables, '
+                  f'{roles.get("persons", "?")} people')
+        return dest, snap
+    _path, env = compose_env('flask')
+    host, user, pw = flask_db_creds(env)
+    if not host:
+        raise Stop('flask: DB_ENDPOINT is not set, so there is no MySQL database to back up')
+    dest = os.path.join(bdir, 'flask.sql' if label == 'pre' else 'flask_cutover.sql')
+    mysql_dump(host, user, pw, dest)
+    snap = mysql_snapshot(host, user, pw)
+    created = dump_table_count(dest)
+    ok = created == len(snap['tables'])
+    ctx.check(app, f'{label} dump finished and has every table', ok,
+              f'{os.path.getsize(dest) // 1024} KB, {created} of {len(snap["tables"])} tables')
+    if not ok:
+        raise Stop(f'flask: the dump has {created} tables but the database has {len(snap["tables"])}')
+    return dest, snap
+
+
+def prune_old(ctx):
+    marked = sorted(d for d in os.listdir(BACKUPS)
+                    if os.path.exists(os.path.join(BACKUPS, d, BACKUP_MARKER)))
+    for d in marked[:-KEEP_BACKUP_DIRS]:
+        shutil.rmtree(os.path.join(BACKUPS, d), ignore_errors=True)
+        log(f'   removed old backup {d}')
+    runs = sorted(os.listdir(RUNS))
+    for d in runs[:-KEEP_RUN_DIRS]:
+        shutil.rmtree(os.path.join(RUNS, d), ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------- rehearsal
+
+def rehearse_spring(plan, ctx):
+    a = APPS['spring']
+    name = 'ocs-rh-spring'
+    rdir = os.path.join(WORK, 'rehearsal-spring')
+    force_rmtree(rdir)
+    os.makedirs(os.path.join(rdir, 'volumes'))
+    db = os.path.join(rdir, 'volumes', 'sqlite.db')
+    shutil.copy2(plan['pre_backup'], db)
+    before = plan['pre_snap']
+    ensure_rehearsal_net()
+    envfile, _env = compose_env('spring', {'JAVA_TOOL_OPTIONS': JAVA_QUIET + ' -Xmx768m'})
+    remove_container(name)
+    ctx.phase('spring: rehearsal', 'new code boots on a copy of the database with no internet access')
+    sh(['docker', 'run', '-d', '--name', name, '--network', REHEARSAL_NET, '--env-file', envfile,
+        '-v', f'{rdir}/volumes:/app/volumes', f'{a["image"]}:ocs-candidate'])
+    try:
+        ip = container_ip(name, REHEARSAL_NET)
+        t0 = time.time()
+        codes = wait_healthy('spring', f'http://{ip}:8585', a['startup_timeout'], container=name,
+                             label='spring rehearsal')
+        ctx.check('spring', 'new code starts and answers on the copy', True,
+                  f'{int(time.time() - t0)}s; ' + ', '.join(f'{p} -> {c}' for p, c, _ in codes))
+        time.sleep(20)   # startup migrations and first scheduled jobs settle
+        logs = container_logs(name)
+        fatal = re.findall(a['fatal'], logs)
+        ctx.check('spring', 'no fatal errors in the startup log', not fatal, ', '.join(sorted(set(fatal))))
+        errors = [l for l in logs.splitlines() if ' ERROR ' in l and 'SQLITE_BUSY' not in l]
+        if errors:
+            ctx.log(f'   note: {len(errors)} ERROR lines in the rehearsal log (see rehearsal-spring.log)')
+        if fatal:
+            raise Stop('spring: rehearsal log shows a fatal startup error')
+    finally:
+        with open(os.path.join(ctx.dir, 'rehearsal-spring.log'), 'w') as f:
+            f.write(container_logs(name))
+        remove_container(name, grace=60)
+    after = sqlite_snapshot(db)
+    problems, notes = compare(before, after, strict=True, allow_row_loss=plan.get('allow_row_loss', ()))
+    for n in notes:
+        ctx.log(f'   {n}')
+    ctx.check('spring', 'schema change keeps every table, column, row and role', not problems,
+              '; '.join(problems) or '; '.join(notes))
+    if problems:
+        raise Stop('spring: rehearsal found data problems: ' + '; '.join(problems))
+    plan['schema_notes'] = notes
+    force_rmtree(rdir)
+
+
+def rehearse_flask(plan, ctx):
+    a = APPS['flask']
+    db_name, web_name, vol = 'ocs-rh-mysql', 'ocs-rh-flask', 'ocs-rh-mysql'
+    pw = secrets.token_hex(16)
+    rdir = os.path.join(WORK, 'rehearsal-flask')
+    force_rmtree(rdir)
+    inst = os.path.join(rdir, 'instance')
+    def copy_readable(src, dst):
+        try:
+            shutil.copy2(src, dst)
+        except PermissionError:
+            ctx.log(f'   rehearsal: skipped unreadable {src}')
+    shutil.copytree(os.path.join(a['dir'], 'instance'), inst, symlinks=True, copy_function=copy_readable,
+                    ignore=shutil.ignore_patterns('backups', 'backup'))
+    os.makedirs(os.path.join(inst, 'backups'))
+    dump_name = os.path.basename(plan['pre_backup'])
+    shutil.copy2(plan['pre_backup'], os.path.join(inst, 'backups', dump_name))
+    ensure_rehearsal_net()
+    if docker_inspect(MYSQL_IMAGE, '{{.Id}}', 'image') is None:
+        ctx.phase('flask: rehearsal', f'downloading {MYSQL_IMAGE} for the scratch database')
+        sh(['docker', 'pull', '-q', MYSQL_IMAGE], timeout=900)
+    ctx.phase('flask: rehearsal', 'loading the dump into a scratch MySQL with no internet access')
+    remove_container(web_name)
+    remove_container(db_name)
+    sh(['docker', 'volume', 'rm', '-f', vol], check=False)
+    sh(['docker', 'run', '-d', '--name', db_name, '--network', REHEARSAL_NET, '-v', f'{vol}:/var/lib/mysql',
+        '-e', f'MYSQL_ROOT_PASSWORD={pw}', '-e', f'MYSQL_DATABASE={FLASK_DB}', MYSQL_IMAGE,
+        '--innodb-buffer-pool-size=64M', '--performance-schema=OFF', '--skip-log-bin', '--max-connections=60'])
+    try:
+        deadline = time.time() + 240
+        while not re.search(r'ready for connections.*port: 3306', container_logs(db_name)):
+            if time.time() > deadline or not container_running(db_name):
+                raise Stop('flask: scratch MySQL did not start:\n' + tail(container_logs(db_name), 15))
+            time.sleep(3)
+        ip = container_ip(db_name, REHEARSAL_NET)
+        mysql_restore(ip, 'root', pw, plan['pre_backup'])
+        before = mysql_snapshot(ip, 'root', pw)
+        prod = plan['pre_snap']
+        # The live snapshot is taken a moment after the dump, so allow for a few rows of live traffic.
+        diff = [t for t in prod['tables'] if abs(before['counts'].get(t, -10 ** 9) - prod['counts'].get(t, 0))
+                > max(5, int(prod['counts'].get(t, 0) * 0.02))]
+        same = before['tables'] == prod['tables'] and not diff
+        ctx.check('flask', 'backup restores with the same tables and row counts', same,
+                  f'{len(before["tables"])} tables, {sum(before["counts"].values())} rows'
+                  + (f'; differs: {", ".join(diff[:5])}' if diff else ''))
+        if not same:
+            raise Stop('flask: the backup does not restore to the same data, so it cannot be trusted for a rollback')
+        envfile, _env = compose_env('flask', {
+            'DB_ENDPOINT': db_name, 'DB_USERNAME': 'root', 'DB_PASSWORD': pw,
+            'GUNICORN_CMD_ARGS': '--workers=2 --threads=2 --bind=0.0.0.0:8587 --timeout=60'})
+        image = f'{a["image"]}:ocs-candidate'
+
+        def tool(*args):
+            p = sh(['docker', 'run', '--rm', '--network', REHEARSAL_NET, '--env-file', envfile,
+                    '-v', f'{inst}:/app/instance', image, 'python', 'scripts/db_upgrade.py', *args],
+                   check=False, timeout=900)
+            return p.returncode, p.stdout
+
+        ctx.phase('flask: rehearsal', 'schema check and upgrade on the copy')
+        rc, report = tool('--check')
+        with open(os.path.join(ctx.dir, 'flask-schema-check.txt'), 'w') as f:
+            f.write(report)
+        summary = '; '.join(l.strip() for l in report.splitlines()
+                            if re.match(r'(Tables to create|Column to add|CANNOT|Rebuild)', l.strip()))
+        action = classify_schema(rc, report)
+        plan['schema_action'], plan['schema_report'] = action, summary
+        ctx.check('flask', 'schema change is safe to apply unattended', True, summary or 'no changes')
+        if action == 'apply':
+            rc2, rep2 = tool('--backup-file', f'instance/backups/{dump_name}')
+            ctx.check('flask', 'db_upgrade.py applies cleanly on the copy', rc2 == 0, tail(rep2, 3).replace('\n', ' | '))
+            if rc2 != 0:
+                raise Stop('flask: db_upgrade.py failed on the copy:\n' + tail(rep2, 15))
+            rc3, rep3 = tool('--check')
+            ctx.check('flask', 'schema is up to date afterwards', rc3 == 0, tail(rep3, 2).replace('\n', ' | '))
+            if rc3 != 0:
+                raise Stop('flask: schema still differs after db_upgrade.py on the copy')
+        ctx.phase('flask: rehearsal', 'new code boots on the copy')
+        sh(['docker', 'run', '-d', '--name', web_name, '--network', REHEARSAL_NET, '--env-file', envfile,
+            '-v', f'{inst}:/app/instance', image])
+        wip = container_ip(web_name, REHEARSAL_NET)
+        t0 = time.time()
+        codes = wait_healthy('flask', f'http://{wip}:8587', a['startup_timeout'], container=web_name,
+                             label='flask rehearsal')
+        ctx.check('flask', 'new code starts and answers on the copy', True,
+                  f'{int(time.time() - t0)}s; ' + ', '.join(f'{p} -> {c}' for p, c, _ in codes))
+        time.sleep(5)
+        logs = container_logs(web_name)
+        fatal = re.findall(a['fatal'], logs)
+        ctx.check('flask', 'no fatal errors in the startup log', not fatal, ', '.join(sorted(set(fatal))))
+        if fatal:
+            raise Stop('flask: rehearsal log shows a fatal startup error')
+        after = mysql_snapshot(ip, 'root', pw)
+        problems, notes = compare(before, after, strict=True, allow_row_loss=plan.get('allow_row_loss', ()))
+        ctx.check('flask', 'schema change keeps every table, column and row', not problems,
+                  '; '.join(problems) or '; '.join(notes) or 'no structural change')
+        if problems:
+            raise Stop('flask: rehearsal found data problems: ' + '; '.join(problems))
+    finally:
+        if container_exists(web_name):
+            with open(os.path.join(ctx.dir, 'rehearsal-flask.log'), 'w') as f:
+                f.write(container_logs(web_name))
+        remove_container(web_name)
+        remove_container(db_name, grace=5)
+        sh(['docker', 'volume', 'rm', '-f', vol], check=False)
+        force_rmtree(rdir)
+
+
+# ----------------------------------------------------------------------------- swapping containers
+
+def bridge_name(app):
+    return f'ocs-bridge-{app}'
+
+
+def start_bridge(app, image_ref, data_dir=None):
+    """Run image_ref on the spare ports, on the app's compose network, sharing its data."""
+    a = APPS[app]
+    name = bridge_name(app)
+    remove_container(name)
+    for live, alt in a['ports'].items():
+        if not port_free(alt):
+            raise CheckFailed(f'{app}: spare port {alt} is already in use')
+    overrides = {'JAVA_TOOL_OPTIONS': JAVA_QUIET} if app == 'spring' else None
+    envfile, _env = compose_env(app, overrides)
+    sub, mount = a['data']
+    data = data_dir or os.path.join(a['dir'], sub)
+    cmd = ['docker', 'run', '-d', '--name', name, '--restart', 'no', '--network', a['network'],
+           '--env-file', envfile, '-v', f'{data}:{mount}', '--label', 'ocs.bridge=1']
+    for live, alt in a['ports'].items():
+        cmd += ['-p', f'127.0.0.1:{alt}:{live}']
+    sh(cmd + [image_ref])
+
+
+def remove_bridge(app):
+    remove_container(bridge_name(app), grace=30)
+
+
+def public_ok(app):
+    return http_status(APPS[app]['public']) in APPS[app]['public_ok']
+
+
+def swap_in(app, image_ref, ctx, bridge_data=None, before_promote=None):
+    """Replace the live container with image_ref while a bridge container serves the traffic."""
+    a = APPS[app]
+    ctx.phase(f'{app}: starting bridge', f'{image_ref} on spare ports')
+    if mem_headroom_mb() < MIN_MEM_MB:
+        raise CheckFailed(f'only {mem_headroom_mb()} MB of memory + swap free; not starting a second {app}')
+    start_bridge(app, image_ref, bridge_data)
+    t0 = time.time()
+    wait_healthy(app, local_base(app, bridge=True), a['startup_timeout'], container=bridge_name(app),
+                 label=f'{app} bridge')
+    ctx.check(app, 'bridge container is healthy', True, f'{int(time.time() - t0)}s')
+    nginx_route(app, 'bridge')
+    ctx.check(app, 'public site answers through the bridge', public_ok(app), a['public'])
+    if before_promote:
+        before_promote()
+    ctx.phase(f'{app}: recreating the live container', image_ref)
+    sh(['docker', 'tag', image_ref, f'{a["image"]}:latest'])
+    compose(app, 'up', '-d', '--no-build', '--force-recreate', a['service'])
+    mark_stopped(app, False)
+    t0 = time.time()
+    wait_healthy(app, local_base(app), a['startup_timeout'], container=a['container'], label=f'{app} live container')
+    ctx.check(app, 'live container is healthy on the new image', True, f'{int(time.time() - t0)}s')
+    nginx_route(app, 'primary')
+    ctx.check(app, 'public site answers from the live container', public_ok(app), a['public'])
+    remove_bridge(app)
+
+
+def swap_sidecars(app, plan, ref_suffix, ctx):
+    a = APPS[app]
+    for svc in plan.get('sidecars', []):
+        _sub, img = a['sidecars'][svc]
+        ref = plan['prev_sidecars'].get(svc) if ref_suffix == 'previous' else f'{img}:ocs-candidate'
+        if not ref:
+            continue
+        sh(['docker', 'tag', ref, f'{img}:latest'])
+        compose(app, 'up', '-d', '--no-build', '--force-recreate', svc)
+        ctx.log(f'   {app}: {svc} recreated on {ref}')
+
+
+def update_checkout(app, plan, ctx):
+    """Fast-forward the server's checkout so it matches what now runs."""
+    a = APPS[app]
+    if plan['target'] == plan['prev_head']:
+        return
+    moved = []
+    for path in plan.get('collisions', []):
+        src = os.path.join(a['dir'], path)
+        if os.path.exists(src):
+            dst = os.path.join(ctx.ensure_backup_dir(), f'{app}-untracked', path)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            moved.append((src, dst))
+            ctx.log(f'   moved untracked {path} aside (upstream now tracks it): {dst}')
+    plan['moved'] = moved
+    p = git(app, 'merge', '--ff-only', '-q', plan['target'], check=False, timeout=300)
+    if p.returncode != 0:
+        for src, dst in moved:
+            shutil.move(dst, src)
+        ctx.warn(f'{app}: the new code is running, but fast-forwarding the checkout failed: {tail(p.stdout, 4)}')
+    else:
+        ctx.log(f'   {app}: checkout fast-forwarded to {plan["target"][:8]}')
+
+
+def restore_checkout(app, plan, ctx):
+    if plan.get('target') == plan.get('prev_head') or not plan.get('prev_head'):
+        return
+    head = git_out(app, 'rev-parse', 'HEAD')
+    if head != plan['prev_head']:
+        p = git(app, 'reset', '--keep', '-q', plan['prev_head'], check=False)
+        if p.returncode != 0:
+            ctx.warn(f'{app}: could not move the checkout back to {plan["prev_head"][:8]}: {tail(p.stdout, 3)}')
+    for src, dst in plan.get('moved', []):
+        if os.path.exists(dst) and not os.path.exists(src):
+            shutil.move(dst, src)
+
+
+def post_verify(app, plan, ctx, seconds=45):
+    """Watch the upgraded app for a while, then compare its database with the cutover backup."""
+    a = APPS[app]
+    ctx.phase(f'{app}: verifying', f'watching for {seconds}s')
+    fails, samples, last_bad = 0, 0, None
+    end = time.time() + seconds
+    while time.time() < end:
+        samples += 1
+        bad = [f'{p} -> {c}' for p, c, ok in health_codes(app, local_base(app)) if c not in ok]
+        if samples % 3 == 1 and not public_ok(app):
+            bad.append('public URL')
+        if bad:
+            fails += 1
+            last_bad = (time.time(), bad)
+        time.sleep(3)
+    recent = last_bad and last_bad[0] > end - 15
+    ctx.check(app, f'stays healthy for {seconds}s (local and public)', fails <= 2 and not recent,
+              f'{fails} bad of {samples} samples' + (f'; last: {", ".join(last_bad[1])}' if last_bad else ''))
+    if fails > 2 or recent:
+        raise CheckFailed(f'{app} was not stable after the upgrade ({fails} failed samples)')
+    restarts = docker_inspect(a['container'], '{{.RestartCount}}', 'container')
+    ctx.check(app, 'live container has not restarted', restarts == '0', f'restarts: {restarts}')
+    if restarts != '0':
+        raise CheckFailed(f'{app} container restarted {restarts} times')
+    logs = container_logs(a['container'], since='10m')
+    fatal = re.findall(a['fatal'], logs)
+    ctx.check(app, 'no fatal errors in the log', not fatal, ', '.join(sorted(set(fatal))))
+    if fatal:
+        raise CheckFailed(f'{app} log shows fatal errors')
+    if app == 'spring':
+        snap = sqlite_snapshot(os.path.join(a['dir'], 'volumes', 'sqlite.db'))
+    else:
+        rc = sh(['docker', 'exec', '-w', '/app', a['container'], 'python', 'scripts/db_upgrade.py', '--check'],
+                check=False, timeout=600)
+        ctx.check(app, 'schema matches the new code', rc.returncode == 0, tail(rc.stdout, 2).replace('\n', ' | '))
+        if rc.returncode != 0:
+            raise CheckFailed('flask schema still differs from the models after the upgrade')
+        _p, env = compose_env('flask')
+        snap = mysql_snapshot(*flask_db_creds(env))
+    problems, notes = compare(plan['cut_snap'], snap, strict=False, allow_row_loss=plan.get('allow_row_loss', ()))
+    ctx.check(app, 'live database keeps every table, column, row and role', not problems,
+              '; '.join(problems) or '; '.join(notes) or 'unchanged')
+    if problems:
+        raise CheckFailed(f'{app} database check failed: ' + '; '.join(problems))
+
+
+def save_last_deploy(ctx, plans):
+    record = {'run_id': ctx.id, 'at': now_iso(), 'backup_dir': ctx.backup_dir, 'apps': {}}
+    for app, plan in plans.items():
+        if plan.get('cutover_started'):
+            record['apps'][app] = {k: plan.get(k) for k in (
+                'prev_head', 'target', 'prev_image', 'prev_sidecars', 'sidecars', 'cut_backup', 'moved')}
+    atomic_write(os.path.join(STATE, 'last_deploy.json'), json.dumps(record, indent=1))
+
+
+def cutover(app, plan, ctx, plans):
+    a = APPS[app]
+    ctx.status['apps'][app]['state'] = 'cutover'
+    ctx.phase(f'{app}: backup right before the switch')
+    plan['cut_backup'], plan['cut_snap'] = backup_app(app, ctx, 'cutover')
+    prev = docker_inspect(a['container'], '{{.Image}}', 'container')
+    plan['prev_image'] = prev
+    sh(['docker', 'tag', prev, f'{a["image"]}:ocs-previous'])
+    plan['prev_sidecars'] = {}
+    for svc in plan['sidecars']:
+        _sub, img = a['sidecars'][svc]
+        cid = out(['docker', 'compose', 'ps', '-q', svc], cwd=a['dir'], check=False)
+        pimg = docker_inspect(cid, '{{.Image}}', 'container') if cid else None
+        if pimg:
+            sh(['docker', 'tag', pimg, f'{img}:ocs-previous'])
+        plan['prev_sidecars'][svc] = pimg
+    plan['cutover_started'] = True
+    save_last_deploy(ctx, plans)
+    try:
+        if app == 'flask' and plan.get('schema_action') == 'apply':
+            ctx.phase('flask: applying the schema change', plan.get('schema_report', ''))
+            inst_backups = os.path.join(a['dir'], 'instance', 'backups')
+            name = f'ocs_cutover_{ctx.id}.sql'
+            try:
+                os.makedirs(inst_backups, exist_ok=True)
+                shutil.copy2(plan['cut_backup'], os.path.join(inst_backups, name))
+            except PermissionError:
+                sh(['sudo', '-n', 'cp', plan['cut_backup'], os.path.join(inst_backups, name)])
+            envfile, _env = compose_env('flask')
+            p = sh(['docker', 'run', '--rm', '--env-file', envfile, '-v', f'{a["dir"]}/instance:/app/instance',
+                    f'{a["image"]}:ocs-candidate', 'python', 'scripts/db_upgrade.py',
+                    '--backup-file', f'instance/backups/{name}'], check=False, timeout=900)
+            with open(os.path.join(ctx.dir, 'flask-schema-apply.txt'), 'w') as f:
+                f.write(p.stdout)
+            ctx.check('flask', 'db_upgrade.py applies cleanly on production', p.returncode == 0,
+                      tail(p.stdout, 3).replace('\n', ' | '))
+            if p.returncode != 0:
+                raise CheckFailed('flask: db_upgrade.py failed on production')
+        swap_in(app, f'{a["image"]}:ocs-candidate', ctx)
+        swap_sidecars(app, plan, 'candidate', ctx)
+        update_checkout(app, plan, ctx)
+        save_last_deploy(ctx, plans)
+        post_verify(app, plan, ctx)
+    except Exception as e:
+        ctx.log(f'!! {app}: {e}')
+        ctx.log(traceback.format_exc())
+        ctx.status['apps'][app]['state'] = 'rolling back'
+        ctx.save()
+        try:
+            rollback_app(app, plan, ctx, restore_db=True)
+        except Exception as e2:
+            ctx.log(traceback.format_exc())
+            ctx.status['apps'][app]['state'] = 'ROLLBACK FAILED'
+            raise RuntimeError(f'{app}: the upgrade failed ({e}) AND the automatic rollback failed ({e2}). '
+                               f'Backups: {ctx.backup_dir}') from e2
+        ctx.status['apps'][app]['state'] = 'rolled back'
+        raise RolledBack(f'{app}: {e}. It was rolled back to the previous version and the database was restored '
+                         f'from the backup taken just before the switch.')
+    ctx.status['apps'][app]['state'] = 'upgraded'
+    ctx.save()
+
+
+def rollback_app(app, plan, ctx, restore_db):
+    a = APPS[app]
+    prev = plan.get('prev_image') or f'{a["image"]}:ocs-previous'
+    if docker_inspect(prev, '{{.Id}}', 'image') is None:
+        prev = f'{a["image"]}:ocs-previous'
+    ctx.phase(f'{app}: rolling back', 'previous image' + (' + database from the cutover backup' if restore_db else ''))
+    if nginx_routes().get(app) == 'bridge':
+        nginx_route(app, 'primary')
+    remove_bridge(app)
+    backup = plan.get('cut_backup')
+    if restore_db and not (backup and os.path.exists(backup)):
+        raise RuntimeError(f'{app}: no cutover backup to restore from')
+    if app == 'spring':
+        if restore_db:
+            copy_dir = os.path.join(WORK, 'rollback-spring', 'volumes')
+            force_rmtree(os.path.dirname(copy_dir))
+            os.makedirs(copy_dir)
+            shutil.copy2(backup, os.path.join(copy_dir, 'sqlite.db'))
+
+            def restore():
+                ctx.phase('spring: restoring the database', backup)
+                mark_stopped(app, True)
+                compose(app, 'stop', '-t', '60', a['service'])
+                sqlite_restore(backup, os.path.join(a['dir'], 'volumes', 'sqlite.db'))
+                ctx.check('spring', 'database restored from the cutover backup', True, backup)
+            swap_in(app, prev, ctx, bridge_data=copy_dir, before_promote=restore)
+            force_rmtree(os.path.dirname(copy_dir))
+        else:
+            swap_in(app, prev, ctx)
+    else:
+        def restore():
+            ctx.phase('flask: restoring the database', backup)
+            _p, env = compose_env('flask')
+            mysql_restore(*flask_db_creds(env), backup)
+            ctx.check('flask', 'database restored from the cutover backup', True, backup)
+        swap_in(app, prev, ctx, before_promote=restore if restore_db else None)
+    swap_sidecars(app, plan, 'previous', ctx)
+    restore_checkout(app, plan, ctx)
+    ok = healthy(app, local_base(app)) and public_ok(app)
+    ctx.check(app, 'healthy after the rollback', ok)
+    if restore_db and plan.get('cut_snap'):
+        if app == 'spring':
+            snap = sqlite_snapshot(os.path.join(a['dir'], 'volumes', 'sqlite.db'))
+        else:
+            _p, env = compose_env('flask')
+            snap = mysql_snapshot(*flask_db_creds(env))
+        problems, _n = compare(plan['cut_snap'], snap, strict=False)
+        ctx.check(app, 'restored database matches the backup', not problems, '; '.join(problems))
+    if not ok:
+        raise RuntimeError(f'{app} is not healthy after the rollback')
+
+
+# ----------------------------------------------------------------------------- heal
+
+def mark_stopped(app, stopped):
+    path = os.path.join(STATE, 'stopped_by_ocs.json')
+    data = read_json(path, {}) or {}
+    if stopped:
+        data[app] = now_iso()
+    else:
+        data.pop(app, None)
+    atomic_write(path, json.dumps(data))
+
+
+def heal(ctx, quiet=False):
+    """Undo anything a crashed run could have left behind."""
+    routes = nginx_routes()
+    stopped_by_us = read_json(os.path.join(STATE, 'stopped_by_ocs.json'), {}) or {}
+    for app in APP_ORDER:
+        a = APPS[app]
+        live_ok = healthy(app, local_base(app))
+        if app in stopped_by_us and not container_running(a['container']):
+            ctx.log(f'   heal: {app} live container is stopped; starting it')
+            compose(app, 'up', '-d', '--no-build', a['service'])
+            mark_stopped(app, False)
+            try:
+                wait_healthy(app, local_base(app), a['startup_timeout'], label=f'{app} live container')
+                live_ok = True
+            except CheckFailed as e:
+                ctx.warn(f'heal: {e}')
+        if routes.get(app) == 'bridge':
+            if live_ok:
+                ctx.log(f'   heal: nginx still sent {app} to the bridge; pointing it back at the live container')
+                nginx_route(app, 'primary')
+                remove_bridge(app)
+            else:
+                ctx.warn(f'heal: {app} live container is unhealthy and the bridge is serving; leaving it as is')
+        elif container_exists(bridge_name(app)):
+            ctx.log(f'   heal: removing leftover bridge for {app}')
+            remove_bridge(app)
+    for name in ('ocs-rh-spring', 'ocs-rh-flask', 'ocs-rh-mysql'):
+        if container_exists(name):
+            remove_container(name, grace=5)
+    sh(['docker', 'volume', 'rm', '-f', 'ocs-rh-mysql'], check=False)
+
+
+# ----------------------------------------------------------------------------- jobs
+
+def preflight(ctx, needs_nginx=True, allow_unhealthy=False):
+    ctx.phase('preflight')
+    free = disk_free_gb()
+    if not ctx.check('system', f'at least {MIN_FREE_GB} GB free disk', free >= MIN_FREE_GB, f'{free:.1f} GB free'):
+        raise Stop(f'only {free:.1f} GB free on /; free space first (docker image prune, old backups)')
+    swap = meminfo().get('SwapTotal', 0)
+    if not ctx.check('system', 'swap is on', swap > 1000, f'{swap} MB'):
+        raise Stop('swap is off; a spring build without swap froze the server on Nov 20')
+    head = mem_headroom_mb()
+    if not ctx.check('system', 'enough memory + swap free', head >= MIN_MEM_MB, f'{head} MB'):
+        raise Stop(f'only {head} MB of memory + swap free')
+    if needs_nginx and not ctx.check('system', 'nginx routes through the managed upstreams', nginx_ready()):
+        raise Stop('nginx is not set up for zero-downtime switching yet; run once: ~/ocs-upgrade/bin/ocs-upgrade setup-nginx')
+    for app in APP_ORDER:
+        ok = healthy(app, local_base(app))
+        ctx.check(app, 'production is healthy before starting', ok,
+                  ', '.join(f'{p} -> {c}' for p, c, _ in health_codes(app, local_base(app))))
+        if not ok and not allow_unhealthy:
+            raise Stop(f'{app} is not healthy right now, so it is not a safe moment to upgrade')
+        for alt in APPS[app]['ports'].values():
+            if not port_free(alt):
+                raise Stop(f'spare port {alt} is in use')
+
+
+def do_upgrade(ctx, job, args):
+    preflight(ctx, needs_nginx=(job != 'rehearse'))
+    ctx.phase('checking what is new')
+    plans = {}
+    for app in APP_ORDER:
+        if args.only and app not in args.only:
+            continue
+        plans[app] = plan_app(app, job, ctx)
+        plans[app]['allow_row_loss'] = tuple(args.allow_row_loss or ())
+    todo = [app for app in APP_ORDER if app in plans and plans[app]['needed']]
+    for app in plans:
+        f = plans[app]['facts']
+        ctx.log(f'   {app}: deployed {(f["deployed"] or "?")[:8]}, upstream {(f["upstream"] or "?")[:8]}, '
+                f'{"upgrade to " + plans[app]["target"][:8] if plans[app]["needed"] else "up to date"}')
+    if not todo:
+        ctx.status['message'] = 'Everything is already up to date.'
+        return 'nothing_to_do'
+    if job == 'auto':
+        failed = read_json(os.path.join(STATE, 'auto_failed.json'), {}) or {}
+        targets = {app: plans[app]['target'] for app in todo}
+        if failed.get('targets') == targets:
+            ctx.status['message'] = ('These commits already failed an automatic upgrade; waiting for new commits '
+                                     'or a manual run.')
+            return 'skipped'
+    ctx.phase('backups', ', '.join(todo))
+    for app in todo:
+        plans[app]['pre_backup'], plans[app]['pre_snap'] = backup_app(app, ctx, 'pre')
+    for app in todo:
+        build_images(app, plans[app], ctx)
+    for app in todo:
+        ctx.status['apps'][app]['state'] = 'rehearsing'
+        ctx.save()
+        (rehearse_spring if app == 'spring' else rehearse_flask)(plans[app], ctx)
+        ctx.status['apps'][app]['state'] = 'rehearsal passed'
+        ctx.save()
+    if job == 'rehearse':
+        ctx.status['message'] = 'Rehearsal passed. Production was not touched.'
+        return 'rehearsal_passed'
+    for app in todo:
+        cutover(app, plans[app], ctx, plans)
+    ctx.phase('cleaning up')
+    sh(['docker', 'image', 'prune', '-f'], check=False, timeout=600)
+    ctx.status['message'] = 'Upgraded ' + ', '.join(
+        f'{app} {plans[app]["facts"]["deployed"][:8] if plans[app]["facts"]["deployed"] else "?"} -> '
+        f'{plans[app]["target"][:8]}' for app in todo)
+    return 'upgraded'
+
+
+def do_rollback(ctx, restore_db):
+    last = read_json(os.path.join(STATE, 'last_deploy.json'))
+    if not last or not last.get('apps'):
+        raise Stop('there is no recorded deploy to roll back')
+    preflight_rb = [app for app in APP_ORDER if app in last['apps']]
+    ctx.phase('rollback', f'deploy {last["run_id"]}: {", ".join(preflight_rb)}')
+    for app in preflight_rb:
+        plan = dict(last['apps'][app])
+        plan['moved'] = [tuple(m) for m in plan.get('moved') or []]
+        plan['cut_snap'] = None
+        ctx.status['apps'][app] = {'from': (plan.get('target') or '')[:8], 'to': (plan.get('prev_head') or '')[:8],
+                                   'state': 'rolling back'}
+        ctx.save()
+        rollback_app(app, plan, ctx, restore_db)
+        ctx.status['apps'][app]['state'] = 'rolled back'
+    ctx.status['message'] = f'Rolled back the deploy from {last["run_id"]}' + (' and restored the databases' if restore_db else '')
+    return 'rolled_back'
+
+
+def job_main(job, args):
+    global CTX
+    ensure_dirs()
+    lock = open(os.path.join(STATE, 'lock'), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('another ocs-upgrade run is in progress', file=sys.stderr)
+        return 75
+    CTX = ctx = Ctx(job)
+    ctx.log(f'ocs-upgrade {job} (run {ctx.id})')
+    result, message = 'failed', ''
+    try:
+        heal(ctx)
+        if job == 'heal':
+            result, message = 'healed', 'Checked nginx and temporary containers.'
+        elif job in ('rollback', 'rollback-db'):
+            result = do_rollback(ctx, restore_db=(job == 'rollback-db'))
+        else:
+            result = do_upgrade(ctx, job, args)
+        message = ctx.status.get('message') or message
+    except RolledBack as e:
+        result, message = 'rolled_back', str(e)
+    except Stop as e:
+        done = [a for a, v in ctx.status['apps'].items() if v.get('state') == 'upgraded']
+        result, message = e.result, str(e)
+        if done:
+            message += f' ({", ".join(done)} had already been upgraded and stays upgraded.)'
+        elif 'not touched' not in message:
+            message += ' Production was not touched.'
+    except Exception as e:
+        ctx.log(traceback.format_exc())
+        if any(v.get('state') in ('cutover', 'upgraded', 'rolling back', 'rolled back', 'ROLLBACK FAILED')
+               for v in ctx.status['apps'].values()):
+            result, message = 'failed', str(e)
+        else:
+            result, message = 'stopped', f'{e}\nStopped before any change to production.'
+    finally:
+        for p in ctx.tempfiles:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        force_rmtree(os.path.join(WORK, 'build'))
+        try:
+            for name in ('ocs-rh-spring', 'ocs-rh-flask', 'ocs-rh-mysql'):
+                if container_exists(name):
+                    remove_container(name, grace=5)
+            prune_old(ctx)
+        except Exception as e:
+            ctx.log(f'cleanup: {e}')
+    if job == 'auto':
+        path = os.path.join(STATE, 'auto_failed.json')
+        if result in ('stopped', 'needs_decision', 'rolled_back', 'failed'):
+            targets = {a: v['to'] for a, v in ctx.status['apps'].items() if 'to' in v}
+            atomic_write(path, json.dumps({'targets': targets, 'run_id': ctx.id}))
+        elif result == 'upgraded' and os.path.exists(path):
+            os.remove(path)
+    ctx.status.update(state='finished', result=result, message=message, finished=now_iso(), phase='done')
+    ctx.save()
+    ctx.log(f'== result: {result}')
+    ctx.log(message)
+    with open(os.path.join(STATE, 'history.jsonl'), 'a') as f:
+        f.write(json.dumps({k: ctx.status.get(k) for k in (
+            'run_id', 'job', 'started', 'finished', 'result', 'message', 'apps', 'backup_dir', 'warnings')}) + '\n')
+    hook = os.path.join(ROOT, 'notify-hook')
+    if os.access(hook, os.X_OK) and result not in ('nothing_to_do', 'healed'):
+        sh([hook, result, message], check=False, timeout=60)
+    return 0 if result in ('upgraded', 'nothing_to_do', 'rehearsal_passed', 'healed', 'skipped') else 1
+
+
+# ----------------------------------------------------------------------------- status for the cockpit page
+
+def status_json(fetch=False):
+    ensure_dirs()
+    lockf = open(os.path.join(STATE, 'lock'), 'a')
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        running = False
+        fcntl.flock(lockf, fcntl.LOCK_UN)
+    except BlockingIOError:
+        running = True
+    apps = {}
+    for app in APP_ORDER:
+        try:
+            f = app_facts(app, fetch=fetch and not running)
+            f['healthy'] = healthy(app, local_base(app))
+            f['public_ok'] = public_ok(app)
+            apps[app] = f
+        except Exception as e:
+            apps[app] = {'error': str(e)}
+    timer = {}
+    p = sh(['systemctl', '--user', 'is-enabled', 'ocs-upgrade-auto.timer'], check=False)
+    timer['enabled'] = p.stdout.strip() == 'enabled'
+    p = sh(['systemctl', '--user', 'show', 'ocs-upgrade-auto.timer', '-p', 'NextElapseUSecRealtime', '--value'],
+           check=False)
+    timer['next'] = p.stdout.strip()
+    history = []
+    try:
+        with open(os.path.join(STATE, 'history.jsonl')) as f:
+            history = [json.loads(l) for l in f if l.strip()][-20:][::-1]
+    except OSError:
+        pass
+    m = meminfo()
+    return {
+        'running': running,
+        'status': read_json(os.path.join(STATE, 'status.json'), {}),
+        'apps': apps,
+        'timer': timer,
+        'history': history,
+        'last_deploy': read_json(os.path.join(STATE, 'last_deploy.json')),
+        'nginx': nginx_routes(),
+        'system': {'disk_free_gb': round(disk_free_gb(), 1), 'mem_available_mb': m.get('MemAvailable'),
+                   'swap_free_mb': m.get('SwapFree'), 'swap_total_mb': m.get('SwapTotal')},
+        'checked_at': now_iso(),
+    }
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='ocs-upgrade', description=__doc__.split('\n')[0])
+    sub = p.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run', help='run a job now in this terminal (normally systemd runs it)')
+    r.add_argument('job', choices=['deploy', 'rehearse', 'redeploy', 'auto', 'rollback', 'rollback-db', 'heal'])
+    r.add_argument('--only', action='append', choices=APP_ORDER, help='limit to one app (repeatable)')
+    r.add_argument('--allow-row-loss', action='append', metavar='TABLE',
+                   help='accept that this table loses rows during the upgrade (repeatable)')
+    s = sub.add_parser('status', help='print state as JSON (used by the cockpit page)')
+    s.add_argument('--fetch', action='store_true', help='git fetch first to see new commits')
+    n = sub.add_parser('setup-nginx', help='one-time: route spring/flask through the managed upstreams')
+    n.add_argument('--undo', action='store_true', help='restore the nginx site files from before setup')
+    n.add_argument('--dry-run', action='store_true', help='show the change without making it')
+    sub.add_parser('render-nginx', help='print the managed upstream file for the current routes')
+    args = p.parse_args(argv)
+    if args.cmd == 'run':
+        return job_main(args.job, args)
+    if args.cmd == 'status':
+        print(json.dumps(status_json(args.fetch)))
+        return 0
+    if args.cmd == 'setup-nginx':
+        setup_nginx(args.undo, args.dry_run)
+        return 0
+    if args.cmd == 'render-nginx':
+        print(render_upstreams(nginx_routes()), end='')
+        return 0
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

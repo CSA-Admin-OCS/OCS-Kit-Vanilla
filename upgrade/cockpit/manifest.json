@@ -1,0 +1,13 @@
+{
+  "version": 0,
+  "name": "ocs-upgrade",
+  "menu": {
+    "index": {
+      "label": "App upgrades",
+      "order": 5,
+      "keywords": [
+        { "matches": ["upgrade", "deploy", "spring", "flask", "database", "rollback"] }
+      ]
+    }
+  }
+}

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>App upgrades</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="upgrade.css">
+  <script src="../base1/cockpit.js"></script>
+  <script src="upgrade.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="top">
+      <div>
+        <h1>App upgrades</h1>
+        <p class="sub">Spring and flask on this server. Every upgrade is rehearsed on a copy of the data first,
+          and the live sites keep serving while containers are swapped.</p>
+      </div>
+      <div id="pill" class="pill pill-idle">Loading…</div>
+    </header>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <section class="actions">
+      <button id="btn-deploy" class="btn btn-primary" disabled>Upgrade now</button>
+      <button id="btn-rehearse" class="btn" disabled>Rehearse only</button>
+      <button id="btn-refresh" class="btn btn-plain">Check for updates</button>
+      <span class="spacer"></span>
+      <label class="switch" title="Every night at 4:15 AM, upgrade if there are new commits">
+        <input type="checkbox" id="auto-toggle">
+        <span class="track"><span class="knob"></span></span>
+        <span>Nightly automatic upgrade <span id="auto-next" class="muted"></span></span>
+      </label>
+    </section>
+
+    <section id="apps" class="apps"></section>
+
+    <section class="panel" id="run-panel">
+      <div class="panel-head">
+        <h2 id="run-title">Last run</h2>
+        <span id="run-phase" class="muted"></span>
+      </div>
+      <div id="run-result" class="result" hidden></div>
+      <ol id="checks" class="checks"></ol>
+      <details id="log-wrap" open>
+        <summary>Live log</summary>
+        <pre id="log" class="log"></pre>
+      </details>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>History</h2>
+        <button id="btn-rollback" class="btn btn-danger-plain" disabled>Roll back last upgrade…</button>
+      </div>
+      <table class="history">
+        <thead><tr><th>When</th><th>Job</th><th>Result</th><th>Details</th></tr></thead>
+        <tbody id="history"></tbody>
+      </table>
+      <p class="muted small" id="sysline"></p>
+    </section>
+  </main>
+
+  <div id="modal" class="modal" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <div id="modal-body"></div>
+      <div class="dialog-actions">
+        <button id="modal-cancel" class="btn">Cancel</button>
+        <button id="modal-ok" class="btn btn-primary"></button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

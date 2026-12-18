@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly automatic spring/flask upgrade (only runs when there are new commits)
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=false
+Unit=ocs-upgrade@auto.service
+
+[Install]
+WantedBy=timers.target

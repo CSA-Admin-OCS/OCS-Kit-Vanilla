@@ -1,0 +1,14 @@
+[Unit]
+Description=OCS spring/flask upgrade job: %i
+Documentation=file:///home/ubuntu/ocs-upgrade/README.md
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Runs as the ubuntu user's systemd (lingering), so the job keeps going after the
+# cockpit tab or SSH session that started it is closed.
+ExecStart=%h/ocs-upgrade/bin/ocs-upgrade run %i
+TimeoutStartSec=3h
+Nice=5
+KillMode=mixed
+TimeoutStopSec=5min

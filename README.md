@@ -197,9 +197,20 @@ the preview runs in the `ocskit-pages-preview` container (`docker stop|start ocs
 | `--dry-run` | print every command and file write without doing anything |
 | `--no-browser`, `--port N` | web page: don't open a browser / fixed port |
 
+## Production upgrades (`upgrade/`)
+
+`upgrade/` holds `ocs-upgrade`, the tool that upgrades the Open Coding Society's own production
+backends on cockpit from an **App upgrades** button in the cockpit web console. Each run backs up
+both databases, builds and rehearses the new code on a copy of the data, swaps each backend in
+behind nginx with no downtime, and rolls back automatically if a check fails. It is configured for
+cockpit's folders, ports and container names, and the installer does not set it up yet; see
+[upgrade/README.md](upgrade/README.md) and the
+[OCS-in-a-Kit Upgrades](https://pages.opencodingsociety.com/documentation/ocs-in-a-kit/upgrades) page.
+
 ## Development
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s upgrade/tests -v                 # upgrade tool
 python3 ocs_kit_installer.py --dry-run --answers answers.json   # see exactly what would run
 ```

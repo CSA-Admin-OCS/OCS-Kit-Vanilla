@@ -1,0 +1,9 @@
+[Unit]
+Description=After a reboot, point nginx back at healthy containers and clear leftovers from an interrupted upgrade
+
+[Timer]
+OnBootSec=3min
+Unit=ocs-upgrade@heal.service
+
+[Install]
+WantedBy=timers.target
