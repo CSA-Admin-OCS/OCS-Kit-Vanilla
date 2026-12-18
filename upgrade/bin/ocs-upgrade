@@ -153,6 +153,9 @@ def tail(text, n=20):
 def ensure_dirs():
     for d in (STATE, RUNS, WORK, BACKUPS):
         os.makedirs(d, exist_ok=True)
+    # Backups and rehearsal copies hold the databases (password hashes included): owner only.
+    for d in (WORK, BACKUPS):
+        os.chmod(d, 0o700)
 
 
 def atomic_write(path, text, mode=0o644):
@@ -221,7 +224,8 @@ class Ctx:
         self.save()
 
     def ensure_backup_dir(self):
-        os.makedirs(self.backup_dir, exist_ok=True)
+        os.makedirs(self.backup_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.backup_dir, 0o700)
         open(os.path.join(self.backup_dir, BACKUP_MARKER), 'w').close()
         self.status['backup_dir'] = self.backup_dir
         self.save()
@@ -520,6 +524,7 @@ def sqlite_backup(live, dest):
         src.close()
     if ok != 'ok':
         raise Stop(f'spring backup failed its integrity check: {ok}')
+    os.chmod(tmp, 0o600)
     os.replace(tmp, dest)
     return dest
 
@@ -569,7 +574,8 @@ def mysql_dump(host, user, pw, dest):
     base = ['mysqldump', '-h', host, '-u', user, '--single-transaction', '--no-tablespaces']
     err = ''
     for extra in (['--set-gtid-purged=OFF'], []):
-        with open(dest, 'wb') as f:
+        with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
+            os.fchmod(f.fileno(), 0o600)
             p = subprocess.run(base + extra + [FLASK_DB], stdout=f, stderr=subprocess.PIPE,
                                env={**os.environ, 'MYSQL_PWD': pw}, timeout=900)
         err = p.stderr.decode(errors='replace')
