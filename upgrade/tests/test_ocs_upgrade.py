@@ -180,3 +180,74 @@ class NginxTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HandEditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.saved = ocs.APPS.get('flask')
+        ocs.APPS['flask'] = dict(self.saved or {}, dir=d)
+        run = lambda *a: ocs.sh(['git', '-C', d, *a])
+        run('init', '-q')
+        run('config', 'user.email', 't@example.com')
+        run('config', 'user.name', 't')
+        os.makedirs(os.path.join(d, 'websocket'))
+        self.req = os.path.join(d, 'websocket', 'requirements.txt')
+        with open(self.req, 'w') as f:
+            f.write('gevent==22.10.2\n')
+        with open(os.path.join(d, 'gone.txt'), 'w') as f:
+            f.write('x\n')
+        run('add', '-A')
+        run('commit', '-qm', 'one')
+        self.base = ocs.git_out('flask', 'rev-parse', 'HEAD')
+        with open(self.req, 'w') as f:
+            f.write('gevent==24.11.1\n')
+        run('rm', '-q', 'gone.txt')
+        run('commit', '-qam', 'two')
+        self.target = ocs.git_out('flask', 'rev-parse', 'HEAD')
+        run('reset', '-q', '--hard', self.base)
+
+    def tearDown(self):
+        ocs.APPS['flask'] = self.saved
+        self.tmp.cleanup()
+
+    def test_hotfix_equal_to_upstream_matches(self):
+        with open(self.req, 'w') as f:
+            f.write('gevent==24.11.1\n')
+        self.assertTrue(ocs.edit_matches('flask', self.target, 'websocket/requirements.txt'))
+
+    def test_different_edit_does_not_match(self):
+        with open(self.req, 'w') as f:
+            f.write('gevent==23.9.1\n')
+        self.assertFalse(ocs.edit_matches('flask', self.target, 'websocket/requirements.txt'))
+
+    def test_deleted_on_both_sides_matches(self):
+        os.remove(os.path.join(self.tmp.name, 'gone.txt'))
+        self.assertTrue(ocs.edit_matches('flask', self.target, 'gone.txt'))
+        self.assertFalse(ocs.edit_matches('flask', self.base, 'gone.txt'))
+
+    def test_adopted_edit_fast_forwards(self):
+        with open(self.req, 'w') as f:
+            f.write('gevent==24.11.1\n')
+        logs = []
+        ctx = type('Ctx', (), {'log': lambda s, m: logs.append(m), 'warn': lambda s, m: logs.append('WARN ' + m)})()
+        plan = {'target': self.target, 'prev_head': self.base, 'adopted': ['websocket/requirements.txt']}
+        ocs.update_checkout('flask', plan, ctx)
+        self.assertEqual(ocs.git_out('flask', 'rev-parse', 'HEAD'), self.target)
+        self.assertEqual(ocs.dirty_files('flask'), [])
+        self.assertFalse(any(m.startswith('WARN') for m in logs), logs)
+
+
+class ReclaimDiskTests(unittest.TestCase):
+    def test_only_dangling_images_and_old_build_cache(self):
+        calls = []
+        real = ocs.sh
+        ocs.sh = lambda cmd, **kw: calls.append(cmd)
+        try:
+            ocs.reclaim_disk()
+        finally:
+            ocs.sh = real
+        self.assertEqual(calls, [['docker', 'image', 'prune', '-f'],
+                                 ['docker', 'builder', 'prune', '-f', '--filter', 'until=72h']])
+        self.assertFalse(any('volume' in c or '-a' in c or 'system' in c for c in calls))

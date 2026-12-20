@@ -305,6 +305,17 @@ def untracked_files(app):
     return [p for p in raw.split('\0') if p]
 
 
+def edit_matches(app, rev, path):
+    """True when the working-tree file is byte-for-byte what `rev` has (both absent counts as a match)."""
+    full = os.path.join(APPS[app]['dir'], path)
+    want = git(app, 'rev-parse', '-q', '--verify', f'{rev}:{path}', check=False).stdout.strip()
+    if not os.path.lexists(full):
+        return not want
+    if not want or not os.path.isfile(full) or os.path.islink(full):
+        return False
+    return git_out(app, 'hash-object', '--', path) == want
+
+
 def changed_between(app, a, b):
     raw = git(app, 'diff', '--name-only', '-z', a, b).stdout
     return [p for p in raw.split('\0') if p]
@@ -446,6 +457,13 @@ def local_base(app, bridge=False):
 def disk_free_gb(path='/'):
     st = os.statvfs(path)
     return st.f_bavail * st.f_frsize / 1024 ** 3
+
+
+def reclaim_disk(cache_age='72h'):
+    """Free space Docker can rebuild: dangling images and build cache older than cache_age.
+    Never touches volumes, containers or tagged images (so :ocs-previous stays for rollback)."""
+    sh(['docker', 'image', 'prune', '-f'], check=False, timeout=600)
+    sh(['docker', 'builder', 'prune', '-f', '--filter', f'until={cache_age}'], check=False, timeout=900)
 
 
 def meminfo():
@@ -904,6 +922,9 @@ def plan_app(app, job, ctx):
     plan['needed'] = True
     incoming = set(changed_between(app, f['head'], target))
     clash = sorted(incoming & set(f['dirty']))
+    # A hand edit that is already exactly what upstream now has (a hot-fix that was later merged) is safe to adopt.
+    plan['adopted'] = [p for p in clash if edit_matches(app, target, p)]
+    clash = [p for p in clash if p not in plan['adopted']]
     if clash:
         raise NeedsDecision(f'{app}: files edited by hand on the server are also changed upstream: '
                             f'{", ".join(clash)}. Commit or discard those edits first.')
@@ -1306,10 +1327,18 @@ def update_checkout(app, plan, ctx):
             moved.append((src, dst))
             ctx.log(f'   moved untracked {path} aside (upstream now tracks it): {dst}')
     plan['moved'] = moved
+    adopted = plan.get('adopted', [])
+    if adopted:
+        # The edits equal the target's files, so the fast-forward recreates them exactly.
+        git(app, 'checkout', '-q', 'HEAD', '--', *adopted, check=False)
+        ctx.log(f'   {app}: hand edits already upstream, adopting upstream: {", ".join(adopted)}')
     p = git(app, 'merge', '--ff-only', '-q', plan['target'], check=False, timeout=300)
     if p.returncode != 0:
         for src, dst in moved:
             shutil.move(dst, src)
+        for path in adopted:
+            git(app, 'checkout', '-q', plan['target'], '--', path, check=False)
+            git(app, 'reset', '-q', '--', path, check=False)
         ctx.warn(f'{app}: the new code is running, but fast-forwarding the checkout failed: {tail(p.stdout, 4)}')
     else:
         ctx.log(f'   {app}: checkout fast-forwarded to {plan["target"][:8]}')
@@ -1546,6 +1575,12 @@ def heal(ctx, quiet=False):
 def preflight(ctx, needs_nginx=True, allow_unhealthy=False):
     ctx.phase('preflight')
     free = disk_free_gb()
+    if free < MIN_FREE_GB:
+        ctx.log(f'   only {free:.1f} GB free: removing dangling images and old build cache')
+        reclaim_disk()
+        if disk_free_gb() < MIN_FREE_GB:
+            reclaim_disk('0s')
+        free = disk_free_gb()
     if not ctx.check('system', f'at least {MIN_FREE_GB} GB free disk', free >= MIN_FREE_GB, f'{free:.1f} GB free'):
         raise Stop(f'only {free:.1f} GB free on /; free space first (docker image prune, old backups)')
     swap = meminfo().get('SwapTotal', 0)
@@ -1608,7 +1643,7 @@ def do_upgrade(ctx, job, args):
     for app in todo:
         cutover(app, plans[app], ctx, plans)
     ctx.phase('cleaning up')
-    sh(['docker', 'image', 'prune', '-f'], check=False, timeout=600)
+    reclaim_disk()
     ctx.status['message'] = 'Upgraded ' + ', '.join(
         f'{app} {plans[app]["facts"]["deployed"][:8] if plans[app]["facts"]["deployed"] else "?"} -> '
         f'{plans[app]["target"][:8]}' for app in todo)
